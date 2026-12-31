@@ -166,7 +166,7 @@ impl App {
                 x = g.put(x, y, max, if n.open { "▾ " } else { "▸ " }, t.dim, bg, 0);
                 if self.nerd {
                     let f = if n.open { icons::FOLDER_OPEN } else { icons::FOLDER };
-                    x = g.put(x, y, max, &format!("{f} "), if faded { t.dim } else { t.accent }, bg, 0);
+                    x = g.put(x, y, max, &format!("{f}  "), if faded { t.dim } else { t.accent }, bg, 0);
                 }
             } else {
                 let ic = icons::file(&n.name);
