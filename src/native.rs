@@ -15,6 +15,8 @@ use tx::ext::{self, Ext, Src};
 use tx::grid::{Cell, Ev, Grid, Key, Mouse, ALT, BOLD, CTRL, ITALIC, K, SHIFT, UNDER};
 use tx::host::{Git, Hit, Host, Msg, Res, Shell};
 
+use crate::tienda;
+
 enum In {
     Ev(Ev),
     Msg(Msg),
@@ -32,6 +34,7 @@ fn conf_dir() -> PathBuf {
 
 struct Native {
     tx: Sender<In>,
+    shop: Arc<AtomicU64>,
     gen: Arc<AtomicU64>,
 }
 fn e2s(e: impl std::fmt::Display) -> String {
@@ -196,6 +199,36 @@ impl Host for Native {
         std::thread::spawn(move || {
             let _ = tx.send(In::Msg(Msg::Exts(all_exts())));
         });
+    }
+    fn store(&self, q: &str, id: u64) {
+        self.shop.store(id, Ordering::Relaxed);
+        let (tx, q, shop) = (self.tx.clone(), q.to_string(), self.shop.clone());
+        std::thread::spawn(move || {
+            // Se espera a que termine de teclear, para no saturar la tienda.
+            std::thread::sleep(Duration::from_millis(300));
+            if shop.load(Ordering::Relaxed) == id {
+                let _ = tx.send(In::Msg(Msg::Store(id, tienda::search(&q))));
+            }
+        });
+    }
+    fn install(&self, id: &str) {
+        let (tx, id) = (self.tx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let r = tienda::install(&id, &conf_dir().join("extensiones"));
+            if r.is_ok() {
+                let _ = tx.send(In::Msg(Msg::Exts(all_exts())));
+            }
+            let _ = tx.send(In::Msg(Msg::Installed(r)));
+        });
+    }
+    fn uninstall(&self, dir: &Path) -> Res<()> {
+        // Solo se borra dentro de la carpeta del editor, nunca las de VS Code.
+        if dir.parent() != Some(&conf_dir().join("extensiones")) {
+            return Err("es de VS Code; se quita desde allá".into());
+        }
+        std::fs::remove_dir_all(dir).map_err(e2s)?;
+        self.exts();
+        Ok(())
     }
     fn shell(&self, id: usize, cwd: &Path, cols: u16, rows: u16) -> Res<Box<dyn Shell>> {
         let p = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(e2s)?;
@@ -461,6 +494,9 @@ Uso:
   tx CARPETA             abre esa carpeta
   tx ARCHIVO[:LÍNEA]     abre un archivo
   tx ext                 lista las extensiones y dónde se instalan
+  tx ext buscar TEXTO    busca en la tienda Open VSX
+  tx ext instalar ID     instala autor.nombre o un archivo .vsix
+  tx ext quitar ID       desinstala
   tx ext nueva NOMBRE    crea una extensión de ejemplo
   tx --medir [ARCHIVO]   mide cuánto tarda en pintar la primera pantalla
 
@@ -480,10 +516,43 @@ fn ext_cmd(a: &[String]) -> i32 {
                     Src::Dir(d) => d.display().to_string(),
                     Src::Mem(_) => "incluida".into(),
                 };
-                println!("  {:<28} {} comandos, {} temas, {} snippets  ({from})", x.title, x.commands.len(), x.themes.len(), x.snippets.len());
+                println!("  {:<28} {}  ({from})", x.title, x.summary());
             }
             0
         }
+        (Some("buscar"), _) => match tienda::search(&a[1..].join(" ")) {
+            Ok(v) => {
+                for x in &v {
+                    println!("  {:<44} {}", x.id, tx::grid::clip(&format!("{}. {}", x.title, x.desc), 90));
+                }
+                println!("\nPara instalar: tx ext instalar ID");
+                0
+            }
+            Err(e) => {
+                eprintln!("No se pudo buscar: {e}");
+                1
+            }
+        },
+        (Some("instalar"), Some(id)) => match tienda::install(id, &dir) {
+            Ok((_, s)) => {
+                println!("Instalada {s}");
+                0
+            }
+            Err(e) => {
+                eprintln!("No se instaló {id}: {e}");
+                1
+            }
+        },
+        (Some("quitar"), Some(id)) if !id.contains(['/', '\\']) && !id.starts_with('.') => match std::fs::remove_dir_all(dir.join(id.to_lowercase())) {
+            Ok(()) => {
+                println!("Quitada {id}");
+                0
+            }
+            Err(e) => {
+                eprintln!("No se quitó {id}: {e}");
+                1
+            }
+        },
         (Some("nueva"), Some(n)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
             let d = dir.join(n);
             if d.exists() {
@@ -505,7 +574,7 @@ fn ext_cmd(a: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("Uso: tx ext  |  tx ext nueva NOMBRE");
+            eprintln!("Uso: tx ext [buscar TEXTO | instalar ID | quitar ID | nueva NOMBRE]");
             1
         }
     }
@@ -559,7 +628,7 @@ pub fn main() {
     let cfg = std::fs::read_to_string(conf_dir().join("config.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::Value::Null);
     let (tx, rx) = channel();
     let (w, h) = crossterm::terminal::size().unwrap_or((100, 30));
-    let host = Native { tx: tx.clone(), gen: Arc::new(AtomicU64::new(0)) };
+    let host = Native { tx: tx.clone(), shop: Arc::new(AtomicU64::new(0)), gen: Arc::new(AtomicU64::new(0)) };
     let mut app = App::new(Box::new(host), root, &cfg, w.max(1) as usize, h.max(1) as usize);
     if let Some(p) = file {
         if p.exists() {

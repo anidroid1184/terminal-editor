@@ -2,7 +2,7 @@
 use crate::doc::{self, Doc, Pos};
 use crate::ext::{self, Act, Ctx, Ext, Scripts, Snip};
 use crate::grid::{Ev, Grid, Key, Mouse, Rect, ALT, CTRL, K, SHIFT};
-use crate::host::{Git, Host, Msg};
+use crate::host::{Git, Host, Msg, StoreItem};
 use crate::icons::{self, Icon};
 use crate::term::Term;
 use crate::theme::{self, Theme};
@@ -117,6 +117,8 @@ pub enum Do {
     Goto(Pos),
     Cmd(String),
     Theme(usize),
+    Install(String),
+    Remove(PathBuf, String),
     None,
 }
 pub struct Item {
@@ -130,6 +132,8 @@ pub struct Item {
 pub enum Mode {
     Any,
     Themes,
+    Store,
+    Exts,
 }
 pub struct Pal {
     pub input: Input,
@@ -152,6 +156,7 @@ pub enum Yes {
     SaveQuit,
     Quit,
     Delete(PathBuf),
+    Uninstall(PathBuf),
     Overwrite(usize),
     Reload(usize),
     No,
@@ -215,7 +220,8 @@ pub static COMMANDS: &[Command] = &[
     c("term-close", "Cerrar la terminal actual", ""),
     c("theme", "Cambiar tema de color", ""),
     c("icons", "Cambiar entre iconos Nerd Font e insignias", "F6"),
-    c("exts", "Ver las extensiones cargadas", ""),
+    c("store", "Extensiones: buscar e instalar de la tienda", "Alt+X"),
+    c("exts", "Extensiones: ver y quitar las instaladas", ""),
     c("refresh", "Recargar explorador y Git", ""),
     c("quit", "Salir", "Ctrl+Q"),
 ];
@@ -251,6 +257,8 @@ pub struct App {
     files: Vec<PathBuf>,
     indexed: bool,
     grep: (u64, Vec<crate::host::Hit>),
+    store: (u64, Result<Vec<StoreItem>, String>),
+    pub installing: bool,
     pub git: HashMap<PathBuf, Git>,
     pub git_dirs: HashSet<PathBuf>,
     pub branch: String,
@@ -277,7 +285,7 @@ impl App {
             tree: vec![], tree_sel: 0, tree_top: 0, expanded: HashSet::from([root]), side: cfg["sidebar"].as_bool().unwrap_or(true) && w >= 72,
             side_w: 30, term_open: false, term_h: 0, terms: vec![], term_tab: 0, term_next: 1, overlay: None, find: None, comp: None,
             theme, exts: vec![], exts_ready: false, want_theme: want, scripts: None, snips: HashMap::new(), files: vec![], indexed: false,
-            grep: (0, vec![]), git: HashMap::new(), git_dirs: HashSet::new(), branch: String::new(), hits: vec![], toast: None, quit: false,
+            grep: (0, vec![]), store: (0, Ok(vec![])), installing: false, git: HashMap::new(), git_dirs: HashSet::new(), branch: String::new(), hits: vec![], toast: None, quit: false,
             nerd: cfg["nerdFont"].as_bool().unwrap_or(false), boot: None, clip: String::new(), now: 0, click: (0, 0, 0, 0), drag: None, term_dirty: false,
         };
         a.grid.resize(w, h);
@@ -613,6 +621,10 @@ impl App {
                 }
                 self.quit = true;
             }
+            Yes::Uninstall(d) => match self.host.uninstall(&d) {
+                Ok(()) => self.say("Extensión quitada"),
+                Err(e) => self.err(format!("No se quitó: {e}")),
+            },
             Yes::Delete(p) => {
                 if let Err(e) = self.host.remove(&p) {
                     self.err(format!("No se pudo borrar: {e}"));
@@ -697,18 +709,41 @@ impl App {
                     self.filter(false);
                 }
             }
+            Msg::Store(id, r) => {
+                if id == self.store.0 {
+                    self.store.1 = r;
+                    self.filter(false);
+                }
+            }
+            Msg::Installed(r) => {
+                self.installing = false;
+                match r {
+                    Err(e) => self.err(format!("No se instaló: {e}")),
+                    Ok((id, s)) => {
+                        // Si trae temas, se abre la lista para probarlos de una vez.
+                        let title = self.exts.iter().find(|x| !x.themes.is_empty() && matches!(&x.src, ext::Src::Dir(d) if d.ends_with(&id))).map(|x| x.themes[0].0.clone());
+                        self.filter(false);
+                        if let (Some(t), true) = (title, matches!(self.overlay, None | Some(Overlay::Pal(Pal { mode: Mode::Store, .. })))) {
+                            self.palette("", Mode::Themes);
+                            if let Some(Overlay::Pal(p)) = &mut self.overlay {
+                                p.sel = p.items.iter().position(|i| i.label == t).unwrap_or(0);
+                            }
+                            self.preview();
+                        }
+                        self.say(format!("Instalada {s}"));
+                    }
+                }
+            }
             Msg::Exts(v) => {
                 self.exts = v;
                 self.exts_ready = true;
                 self.snips.clear();
-                let mut any = false;
+                crate::lang::clear_extra();
+                crate::tm::reset();
                 for x in &self.exts {
-                    any |= x.langs.is_array();
                     x.register_langs();
                 }
-                if any {
-                    self.docs.iter_mut().for_each(Doc::refresh_lang);
-                }
+                self.docs.iter_mut().for_each(Doc::refresh_lang);
                 // Si el tema venía de una extensión, tomar su versión más nueva.
                 if !self.want_theme.is_empty() && !theme::builtins().iter().any(|t| t.name == self.want_theme) {
                     let w = self.want_theme.clone();
@@ -735,7 +770,44 @@ impl App {
         let mut busy = false;
         let mut items: Vec<Item> = vec![];
         let none = |label: &str| Item { icon: None, label: label.into(), detail: String::new(), hits: vec![], act: Do::None };
-        if mode == Mode::Themes {
+        if mode == Mode::Store {
+            if typed {
+                self.store.0 += 1;
+                self.host.store(&q, self.store.0);
+                busy = true;
+            } else {
+                match &self.store.1 {
+                    Err(e) => items.push(none(&format!("No se pudo buscar: {e}"))),
+                    Ok(v) if v.is_empty() => items.push(none("La tienda no tiene nada con ese nombre")),
+                    Ok(v) => {
+                        for x in v {
+                            let have = self.exts.iter().any(|e| matches!(&e.src, ext::Src::Dir(d) if d.file_name().map(|n| n.to_string_lossy() == x.id.to_lowercase()).unwrap_or(false)));
+                            let n = match x.downloads {
+                                n if n >= 1_000_000 => format!("{:.1} M", n as f64 / 1e6),
+                                n if n >= 1000 => format!("{} mil", n / 1000),
+                                n => n.to_string(),
+                            };
+                            let title = if have { format!("✓ {}", x.title) } else { x.title.clone() };
+                            let label = if x.desc.is_empty() { title.clone() } else { format!("{title}  {}", x.desc) };
+                            items.push(Item { icon: None, label, detail: format!("{}  ↓{n}", x.id.split('.').next().unwrap_or("")), hits: (0..title.chars().count()).collect(), act: Do::Install(x.id.clone()) });
+                        }
+                    }
+                }
+            }
+        } else if mode == Mode::Exts {
+            for x in &self.exts {
+                if let Some((_, hits)) = fuzzy(&q, &x.title) {
+                    let act = match &x.src {
+                        ext::Src::Dir(d) => Do::Remove(d.clone(), x.title.clone()),
+                        _ => Do::None,
+                    };
+                    items.push(Item { icon: Some(icons::file("a.rhai")), label: x.title.clone(), detail: x.summary(), hits, act });
+                }
+            }
+            if items.is_empty() {
+                items.push(none(if self.exts_ready { "Ninguna coincide" } else { "Todavía están cargando" }));
+            }
+        } else if mode == Mode::Themes {
             for (i, (name, from)) in self.theme_list().into_iter().enumerate() {
                 if let Some((_, hits)) = fuzzy(&q, &name) {
                     items.push(Item { icon: None, label: name, detail: from, hits, act: Do::Theme(i) });
@@ -901,6 +973,14 @@ impl App {
                     self.save_cfg();
                 }
             }
+            Do::Install(id) => {
+                if !self.installing {
+                    self.installing = true;
+                    self.host.install(&id);
+                    self.say(format!("Instalando {id}…"));
+                }
+            }
+            Do::Remove(d, name) => self.confirm("Quitar extensión", format!("¿Quitar {name}? Puedes volver a instalarla desde la tienda."), vec![("Cancelar", Yes::No), ("Quitar", Yes::Uninstall(d))]),
             Do::None => {}
         }
     }
@@ -1205,25 +1285,8 @@ impl App {
                 self.save_cfg();
                 self.say(if self.nerd { "Iconos de Nerd Font. Si ves cuadritos, F6 vuelve a las insignias" } else { "Iconos en modo insignia" });
             }
-            "exts" => {
-                let mut items: Vec<Item> = self
-                    .exts
-                    .iter()
-                    .map(|x| {
-                        let mut has = vec![];
-                        for (n, w) in [(x.commands.len(), "comandos"), (x.themes.len(), "temas"), (x.snippets.len(), "snippets")] {
-                            if n > 0 {
-                                has.push(format!("{n} {w}"));
-                            }
-                        }
-                        Item { icon: Some(icons::file("a.rhai")), label: x.title.clone(), detail: has.join(", "), hits: vec![], act: Do::None }
-                    })
-                    .collect();
-                if items.is_empty() {
-                    items.push(Item { icon: None, label: "Todavía están cargando".into(), detail: String::new(), hits: vec![], act: Do::None });
-                }
-                self.overlay = Some(Overlay::Pal(Pal { input: Input::default(), sel: 0, top: 0, items, mode: Mode::Any, busy: false }));
-            }
+            "exts" => self.palette("", Mode::Exts),
+            "store" => self.palette("", Mode::Store),
             "refresh" => {
                 self.refresh();
                 self.host.exts();
@@ -1335,6 +1398,8 @@ impl App {
             (K::Char('f'), true) if shift => "grep",
             (K::Char('f'), false) if k.m == ALT => "grep",
             (K::Char('o'), false) if k.m == ALT => "symbols",
+            (K::Char('x'), true) if shift => "store",
+            (K::Char('x'), false) if k.m == ALT => "store",
             (K::Char('g'), true) => "line",
             (K::Char('s'), true) => "save",
             (K::Char('n'), true) => "new",

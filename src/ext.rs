@@ -28,6 +28,8 @@ pub struct Ext {
     pub snippets: Vec<(String, String)>,
     pub on_save: bool,
     pub langs: Value,
+    vs_langs: Value,
+    grammars: Value,
 }
 pub static BUILTIN: &[&[(&str, &str)]] = &[
     &[("package.json", include_str!("../extensiones/texto/package.json")), ("main.rhai", include_str!("../extensiones/texto/main.rhai"))],
@@ -58,12 +60,56 @@ impl Ext {
             snippets: arr("snippets").iter().map(|x| (s(&x["language"]), s(&x["path"]))).collect(),
             on_save: ours && v["activationEvents"].as_array().map(|a| a.iter().any(|e| e == "onSave")).unwrap_or(false),
             langs: c["txLanguages"].clone(),
+            vs_langs: c["languages"].clone(),
+            grammars: c["grammars"].clone(),
             name,
             src,
         })
     }
     pub fn useful(&self) -> bool {
-        self.main.is_some() || !self.themes.is_empty() || !self.snippets.is_empty() || self.langs.is_array()
+        self.main.is_some() || !self.themes.is_empty() || !self.snippets.is_empty() || self.langs.is_array() || !self.languages().is_empty()
+    }
+    /// Lenguajes que esta extensión sabe colorear.
+    pub fn languages(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.grammars.as_array().into_iter().flatten().filter_map(|g| g["language"].as_str().map(String::from)).collect();
+        v.dedup();
+        v
+    }
+    /// "3 temas, 1 lenguaje"
+    pub fn summary(&self) -> String {
+        let mut out = vec![];
+        for (n, one, many) in [
+            (self.commands.len(), "comando", "comandos"),
+            (self.themes.len(), "tema", "temas"),
+            (self.languages().len(), "lenguaje", "lenguajes"),
+            (self.snippets.len(), "grupo de snippets", "grupos de snippets"),
+        ] {
+            if n > 0 {
+                out.push(format!("{n} {}", if n == 1 { one } else { many }));
+            }
+        }
+        out.join(", ")
+    }
+    /// Las gramáticas se registran aquí, pero solo se leen al abrir un archivo que las use.
+    fn register_grammars(&self) {
+        let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
+        for g in self.grammars.as_array().into_iter().flatten() {
+            let (Some(scope), Some(path)) = (g["scopeName"].as_str(), g["path"].as_str()) else { continue };
+            // Las gramáticas en XML son de antes de VS Code y casi ya no se usan.
+            let (me, p) = (self.clone(), path.to_string());
+            crate::tm::add(scope, Box::new(move || me.load(&p)));
+            let Some(id) = g["language"].as_str() else { continue };
+            for l in self.vs_langs.as_array().into_iter().flatten().filter(|l| l["id"] == id) {
+                let mut files: Vec<String> = strs(&l["extensions"]).iter().map(|e| e.trim_start_matches('.').rsplit('.').next().unwrap_or("").to_lowercase()).collect();
+                files.extend(strs(&l["filenames"]).iter().map(|f| format!("={f}")));
+                let conf = l["configuration"].as_str().and_then(|c| self.load(c)).and_then(|s| theme::jsonc(&s)).unwrap_or(Value::Null);
+                let com = &conf["comments"];
+                let line = com["lineComment"].as_str().or(com["lineComment"]["comment"].as_str()).map(String::from);
+                let b = strs(&com["blockComment"]);
+                let name = l["aliases"][0].as_str().unwrap_or(id);
+                crate::lang::add_grammar(id, name, files, line.into_iter().collect(), (b.len() == 2).then(|| (b[0].clone(), b[1].clone())), scope);
+            }
+        }
     }
     pub fn load(&self, rel: &str) -> Option<String> {
         let rel = rel.trim_start_matches("./");
@@ -78,6 +124,7 @@ impl Ext {
         theme::from_vscode(label, &self.load(path)?, *light, &|inc| self.load(&format!("{dir}/{}", inc.trim_start_matches("./"))))
     }
     pub fn register_langs(&self) {
+        self.register_grammars();
         for l in self.langs.as_array().into_iter().flatten() {
             let list = |k: &str| l[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>();
             let mut words = vec![];

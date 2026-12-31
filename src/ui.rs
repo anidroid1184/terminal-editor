@@ -560,6 +560,8 @@ impl App {
                 self.panel(g, r, bg, t);
                 let ph = match p.mode {
                     Mode::Themes => "Escribe para filtrar los temas",
+                    Mode::Store => "Buscar en Open VSX: dracula, elixir, snippets…",
+                    Mode::Exts => "Enter quita la seleccionada",
                     Mode::Any => "Archivo, o > comando, # texto, @ función, : línea",
                 };
                 g.put(x + 2, 2, max, "❯ ", t.accent, bg, BOLD);

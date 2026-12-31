@@ -33,6 +33,8 @@ pub enum Mode {
     Markdown,
     Diff,
     Plain,
+    /// Coloreado con la gramática de una extensión de VS Code.
+    Grammar,
 }
 #[derive(Debug)]
 pub struct Lang {
@@ -46,6 +48,7 @@ pub struct Lang {
     kw: HashMap<String, Tok>,
     nocase: bool,
     idx: u32,
+    scope: String,
 }
 impl Lang {
     pub fn words(&self) -> impl Iterator<Item = &String> {
@@ -124,7 +127,7 @@ fn build(s: &Spec, idx: u32) -> Lang {
     let block = (b.len() == 2).then(|| (b[0].clone(), b[1].clone()));
     let mut multi: Vec<(String, String, Tok)> = block.iter().map(|(a, b)| (a.clone(), b.clone(), Tok::Com)).collect();
     multi.extend(m.chunks(2).map(|c| (c[0].clone(), c[1].clone(), Tok::Str)));
-    Lang { id: s.id.into(), name: s.name.into(), mode: s.mode, line: words(s.line), block, quotes: s.quotes.into(), multi, kw, nocase, idx }
+    Lang { id: s.id.into(), name: s.name.into(), mode: s.mode, line: words(s.line), block, quotes: s.quotes.into(), multi, kw, nocase, idx, scope: String::new() }
 }
 
 thread_local! {
@@ -174,9 +177,26 @@ pub fn for_file(p: Option<&Path>, first: &str) -> Rc<Lang> {
 pub fn add(id: &str, name: &str, files: Vec<String>, line: Vec<String>, block: Option<(String, String)>, quotes: &str, words: Vec<(String, Tok)>) {
     let idx = CACHE.with(|c| c.borrow().keys().copied().max().unwrap_or(0)).max(SPECS.len() as u32) + 1;
     let multi = block.iter().map(|(a, b)| (a.clone(), b.clone(), Tok::Com)).collect();
-    let l = Lang { id: id.into(), name: name.into(), mode: Mode::Code, line, block, quotes: quotes.into(), multi, kw: words.into_iter().collect(), nocase: false, idx };
+    let l = Lang { id: id.into(), name: name.into(), mode: Mode::Code, line, block, quotes: quotes.into(), multi, kw: words.into_iter().collect(), nocase: false, idx, scope: String::new() };
     CACHE.with(|c| c.borrow_mut().insert(idx, Rc::new(l)));
     EXTRA.with(|e| e.borrow_mut().push((files, idx)));
+}
+
+/// Registra un lenguaje de una extensión de VS Code, coloreado con su gramática.
+pub fn add_grammar(id: &str, name: &str, files: Vec<String>, line: Vec<String>, block: Option<(String, String)>, scope: &str) {
+    // Los lenguajes que ya trae el editor se quedan con su coloreado, que es más rápido.
+    let files: Vec<String> = files.into_iter().filter(|f| !SPECS.iter().any(|s| s.files.split(' ').any(|x| x == f))).collect();
+    if files.is_empty() {
+        return;
+    }
+    let idx = CACHE.with(|c| c.borrow().keys().copied().max().unwrap_or(0)).max(SPECS.len() as u32) + 1;
+    let l = Lang { id: id.into(), name: name.into(), mode: Mode::Grammar, line, block, quotes: String::new(), multi: vec![], kw: HashMap::new(), nocase: false, idx, scope: scope.into() };
+    CACHE.with(|c| c.borrow_mut().insert(idx, Rc::new(l)));
+    EXTRA.with(|e| e.borrow_mut().push((files, idx)));
+}
+/// Olvida los lenguajes de extensiones, antes de volver a cargarlas.
+pub fn clear_extra() {
+    EXTRA.with(|e| e.borrow_mut().clear());
 }
 
 pub type Span = (usize, usize, Tok);
@@ -188,6 +208,11 @@ pub fn line(l: &Lang, s: &str, st: u32) -> (Vec<Span>, u32) {
     let mut out = vec![];
     let end = match l.mode {
         Mode::Plain => 0,
+        Mode::Grammar => {
+            let (v, e) = crate::tm::line(&l.scope, s, st);
+            out = v;
+            e
+        }
         Mode::Code | Mode::Json => scan(l, s, 0, st, &mut out),
         Mode::Conf => conf(l, s, st, &mut out),
         Mode::Css => css(l, s, 0, st, &mut out),

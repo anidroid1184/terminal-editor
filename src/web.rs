@@ -104,6 +104,13 @@ impl Host for Web {
     fn exts(&self) {
         self.0.borrow_mut().out.push_back(Msg::Exts(ext::builtins()));
     }
+    fn store(&self, _: &str, id: u64) {
+        self.0.borrow_mut().out.push_back(Msg::Store(id, Err("la demo no se conecta a la tienda; en tu computador sí".into())));
+    }
+    fn install(&self, _: &str) {}
+    fn uninstall(&self, _: &Path) -> Res<()> {
+        Ok(())
+    }
     fn shell(&self, id: usize, cwd: &Path, _: u16, _: u16) -> Res<Box<dyn Shell>> {
         let s = Sim { fs: self.clone(), id, cwd: cwd.into(), line: String::new() };
         s.out("\x1b[2mTerminal de demostración: en tu computador aquí corre tu shell de verdad.\r\nPrueba: ls, cat README.md, tree, ayuda\x1b[0m\r\n");

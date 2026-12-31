@@ -10,6 +10,7 @@ pub mod icons;
 pub mod lang;
 pub mod term;
 pub mod theme;
+pub mod tm;
 pub mod ui;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
