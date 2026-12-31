@@ -12,5 +12,6 @@ pub mod term;
 pub mod theme;
 pub mod tm;
 pub mod ui;
+pub mod uso;
 #[cfg(target_arch = "wasm32")]
 pub mod web;

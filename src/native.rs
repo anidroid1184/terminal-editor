@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tx::uso;
 use tx::app::App;
 use tx::doc::{matches, Pos};
 use tx::ext::{self, Ext, Src};
@@ -220,6 +221,16 @@ impl Host for Native {
             }
             let _ = tx.send(In::Msg(Msg::Installed(r)));
         });
+    }
+    fn usage(&self, width: usize) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let (v, c) = usage(width);
+            let _ = tx.send(In::Msg(Msg::Usage(v, c)));
+        });
+    }
+    fn connect_claude(&self) -> Res<()> {
+        connect_claude()
     }
     fn uninstall(&self, dir: &Path) -> Res<()> {
         // Solo se borra dentro de la carpeta del editor, nunca las de VS Code.
@@ -498,6 +509,8 @@ Uso:
   tx ext instalar ID     instala autor.nombre o un archivo .vsix
   tx ext quitar ID       desinstala
   tx ext nueva NOMBRE    crea una extensión de ejemplo
+  tx uso                 uso semanal de Claude Code, Codex, Gemini CLI y Cursor
+  tx uso conectar        muestra también tus límites de Claude Code
   tx --medir [ARCHIVO]   mide cuánto tarda en pintar la primera pantalla
 
 Atajos:
@@ -505,6 +518,125 @@ Atajos:
         env!("CARGO_PKG_VERSION"),
         tx::ui::keys_help()
     )
+}
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+/// Diferencia con UTC en segundos. Donde no hay `date`, los días se cortan en UTC.
+fn zone() -> i64 {
+    let o = std::process::Command::new("date").arg("+%z").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let n = o.get(1..).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    (n / 100 * 3600 + n % 100 * 60) * if o.starts_with('-') { -1 } else { 1 }
+}
+fn claude_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"))
+}
+/// Lee los archivos con esa extensión que cambiaron en los últimos 8 días.
+fn recent(dir: &Path, exts: &[&str], f: &mut dyn FnMut(&Path, &str)) {
+    let Ok(d) = std::fs::read_dir(dir) else { return };
+    for e in d.flatten() {
+        let (p, Ok(k)) = (e.path(), e.file_type()) else { continue };
+        if k.is_dir() {
+            recent(&p, exts, f);
+        } else if p.extension().is_some_and(|x| exts.iter().any(|y| x == *y)) {
+            let new = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_none_or(|a| a.as_secs() < 8 * 86_400);
+            if let (true, Ok(b)) = (new, std::fs::read(&p)) {
+                f(&p, &String::from_utf8_lossy(&b));
+            }
+        }
+    }
+}
+/// El informe de uso y si falta conectar Claude Code para ver sus límites.
+fn usage(width: usize) -> (Vec<uso::Line>, bool) {
+    let mut v: Vec<uso::Tool> = uso::TOOLS.iter().map(|n| uso::Tool::new(n)).collect();
+    let dir = claude_dir();
+    v[0].found = dir.join("projects").is_dir();
+    recent(&dir.join("projects"), &["jsonl"], &mut |_, s| v[0].claude(s));
+    if let Ok(s) = std::fs::read_to_string(conf_dir().join("uso-claude.json")) {
+        v[0].claude_limits(&s);
+    }
+    let connect = v[0].found && v[0].limits.is_empty();
+    if connect {
+        v[0].notes.push("Para ver tus límites de la semana, conecta Claude Code".into());
+    }
+    let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"));
+    v[1].found = dir.join("sessions").is_dir();
+    for d in ["sessions", "archived_sessions"] {
+        recent(&dir.join(d), &["jsonl"], &mut |_, s| v[1].codex(s));
+    }
+    let dir = home().join(".gemini").join("tmp");
+    v[2].found = dir.is_dir();
+    recent(&dir, &["json", "jsonl"], &mut |p, s| {
+        if p.components().any(|c| c.as_os_str() == "chats") {
+            v[2].gemini(s)
+        }
+    });
+    // Cursor no deja leer el uso de una cuenta personal: solo se puede exportar a mano.
+    let last = [home().join("Downloads"), home().join("Descargas"), conf_dir()]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten())
+        .filter(|e| e.file_name().to_string_lossy().contains("usage-events") && e.path().extension().is_some_and(|x| x == "csv"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max();
+    match last.and_then(|(t, p)| Some((t, std::fs::read(p).ok()?))) {
+        Some((t, b)) => {
+            v[3].found = true;
+            v[3].cursor(&String::from_utf8_lossy(&b));
+            v[3].notes.push(format!("Exportado hace {}", uso::span(t.elapsed().map(|d| d.as_secs() as i64).unwrap_or(0))));
+        }
+        None => v[3].notes.extend(["Cursor no deja leerlo solo. En cursor.com/dashboard abre Usage, pulsa", "Export CSV y deja el archivo en Descargas: aparecerá aquí."].map(String::from)),
+    }
+    (uso::report(&v, now(), zone(), width), connect)
+}
+fn connect_claude() -> Res<()> {
+    let p = claude_dir().join("settings.json");
+    let old = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e2s(e)),
+    };
+    if !claude_dir().is_dir() {
+        return Err("no encontré Claude Code en este equipo".into());
+    }
+    let exe = std::env::current_exe().map_err(e2s)?;
+    std::fs::write(&p, uso::connect(&old, &exe.to_string_lossy())?).map_err(e2s)
+}
+fn usage_cmd(a: &[String]) -> i32 {
+    match a.first().map(String::as_str) {
+        None => {
+            for l in usage(72).0 {
+                println!("{}", l.iter().map(|x| x.0.as_str()).collect::<String>().trim_end());
+            }
+            0
+        }
+        // Claude Code llama a este comando para dibujar su barra de estado.
+        Some("claude") => {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+            let (save, show) = uso::status(&s, now());
+            if let Some(b) = save {
+                let _ = std::fs::create_dir_all(conf_dir());
+                let _ = std::fs::write(conf_dir().join("uso-claude.json"), b);
+            }
+            println!("{show}");
+            0
+        }
+        Some("conectar") => match connect_claude() {
+            Ok(()) => {
+                println!("Conectado. Los porcentajes aparecen cuando Claude Code responda de nuevo.");
+                0
+            }
+            Err(e) => {
+                eprintln!("No se conectó: {e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!("Uso: tx uso [conectar]");
+            1
+        }
+    }
 }
 fn ext_cmd(a: &[String]) -> i32 {
     let dir = conf_dir().join("extensiones");
@@ -586,6 +718,7 @@ pub fn main() {
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => return print!("{}", help()),
         Some("-V" | "--version") => return println!("tx {}", env!("CARGO_PKG_VERSION")),
+        Some("uso") => std::process::exit(usage_cmd(&args[1..])),
         Some("ext") => std::process::exit(ext_cmd(&args[1..])),
         _ => {}
     }

@@ -554,6 +554,40 @@ impl App {
         let x = (g.w - w) / 2;
         let max = x + w - 2;
         match &o {
+            Overlay::Usage { lines, connect, top } => {
+                let wait = vec![vec![("Leyendo el uso de tus herramientas…".to_string(), crate::uso::Tone::Dim)]];
+                let v = lines.as_ref().unwrap_or(&wait);
+                let rows = v.len().min(g.h.saturating_sub(6)).max(1);
+                let top = (*top).min(v.len().saturating_sub(rows));
+                self.panel(g, Rect::new(x, 1, w, rows + 4), bg, t);
+                g.put(x + 2, 2, max, "Uso de IA", t.accent, bg, BOLD);
+                let hint = match (*connect, v.len() > rows) {
+                    (true, _) => "Enter conecta Claude Code · Esc cierra",
+                    (_, true) => "↑ ↓ mueve · Esc cierra",
+                    _ => "Esc cierra",
+                };
+                g.put(max.saturating_sub(sw(hint)).max(x + 13), 2, max, hint, t.dim, bg, 0);
+                for (i, l) in v.iter().skip(top).take(rows).enumerate() {
+                    let mut cx = x + 2;
+                    for (s, tone) in l {
+                        use crate::uso::Tone::*;
+                        let (c, at) = match tone {
+                            Text => (t.fg, 0),
+                            Dim => (t.dim, 0),
+                            Accent => (t.accent, 0),
+                            Warn => (t.modi, 0),
+                            Bad => (t.del, 0),
+                            Title => (t.fg, BOLD),
+                        };
+                        cx = g.put(cx, 4 + i, max, s, c, bg, at);
+                    }
+                }
+                self.overlay = Some(match o {
+                    Overlay::Usage { lines, connect, .. } => Overlay::Usage { lines, connect, top },
+                    o => o,
+                });
+                return;
+            }
             Overlay::Pal(p) => {
                 let rows = p.items.len().clamp(1, (g.h.saturating_sub(6)).min(14));
                 let r = Rect::new(x, 1, w, rows + 4);

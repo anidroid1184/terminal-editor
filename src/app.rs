@@ -159,11 +159,14 @@ pub enum Yes {
     Uninstall(PathBuf),
     Overwrite(usize),
     Reload(usize),
+    Connect,
     No,
 }
 pub enum Overlay {
     Pal(Pal),
     Prompt { title: String, hint: String, input: Input, ask: Ask },
+    /// Uso de IA: las líneas (o nada mientras se calculan), si falta conectar Claude Code y desde dónde se ve.
+    Usage { lines: Option<Vec<crate::uso::Line>>, connect: bool, top: usize },
     Confirm { title: String, text: String, opts: Vec<(String, Yes)>, sel: usize },
 }
 #[derive(Default)]
@@ -222,6 +225,8 @@ pub static COMMANDS: &[Command] = &[
     c("icons", "Cambiar entre iconos Nerd Font e insignias", "F6"),
     c("store", "Extensiones: buscar e instalar de la tienda", "Alt+X"),
     c("exts", "Extensiones: ver y quitar las instaladas", ""),
+    c("usage", "Uso de IA: Claude Code, Codex, Gemini y Cursor", "Alt+U"),
+    c("usage-claude", "Uso de IA: conectar Claude Code para ver tus límites", ""),
     c("refresh", "Recargar explorador y Git", ""),
     c("quit", "Salir", "Ctrl+Q"),
 ];
@@ -621,6 +626,10 @@ impl App {
                 }
                 self.quit = true;
             }
+            Yes::Connect => match self.host.connect_claude() {
+                Ok(()) => self.say("Conectado. Los porcentajes aparecen cuando Claude Code responda de nuevo"),
+                Err(e) => self.err(format!("No se conectó: {e}")),
+            },
             Yes::Uninstall(d) => match self.host.uninstall(&d) {
                 Ok(()) => self.say("Extensión quitada"),
                 Err(e) => self.err(format!("No se quitó: {e}")),
@@ -707,6 +716,11 @@ impl App {
                 if id == self.grep.0 {
                     self.grep.1 = v;
                     self.filter(false);
+                }
+            }
+            Msg::Usage(v, c) => {
+                if let Some(Overlay::Usage { lines, connect, .. }) = &mut self.overlay {
+                    (*lines, *connect) = (Some(v), c);
                 }
             }
             Msg::Store(id, r) => {
@@ -1287,6 +1301,16 @@ impl App {
             }
             "exts" => self.palette("", Mode::Exts),
             "store" => self.palette("", Mode::Store),
+            "usage" => {
+                self.comp = None;
+                self.overlay = Some(Overlay::Usage { lines: None, connect: false, top: 0 });
+                self.host.usage(self.grid.w.saturating_sub(8).min(72));
+            }
+            "usage-claude" => self.confirm(
+                "Conectar Claude Code",
+                "Claude Code le pasará tus porcentajes de 5 horas y de la semana a este editor, y los mostrará en su barra de estado. Se agrega una línea a ~/.claude/settings.json.".into(),
+                vec![("Conectar", Yes::Connect), ("Cancelar", Yes::No)],
+            ),
             "refresh" => {
                 self.refresh();
                 self.host.exts();
@@ -1400,6 +1424,7 @@ impl App {
             (K::Char('o'), false) if k.m == ALT => "symbols",
             (K::Char('x'), true) if shift => "store",
             (K::Char('x'), false) if k.m == ALT => "store",
+            (K::Char('u'), false) if k.m == ALT => "usage",
             (K::Char('g'), true) => "line",
             (K::Char('s'), true) => "save",
             (K::Char('n'), true) => "new",
@@ -1673,6 +1698,15 @@ impl App {
                     input.key(k);
                 }
             }
+            Overlay::Usage { top, connect, .. } => match k.k {
+                K::Down => *top += 1,
+                K::Up => *top = top.saturating_sub(1),
+                K::PgDn => *top += 10,
+                K::PgUp => *top = top.saturating_sub(10),
+                K::Enter if *connect => self.run("usage-claude"),
+                K::F(1) => self.run("commands"),
+                _ => {}
+            },
             Overlay::Confirm { opts, sel, .. } => match k.k {
                 K::Left | K::Up => *sel = (*sel + opts.len() - 1) % opts.len(),
                 K::Right | K::Down | K::Tab => *sel = (*sel + 1) % opts.len(),
@@ -1702,6 +1736,9 @@ impl App {
                     }
                 }
                 Some(Hit::Item(_) | Hit::Overlay) => {
+                    if let Some(Overlay::Usage { top, .. }) = &mut self.overlay {
+                        *top = (*top as i32 + n * 3).max(0) as usize;
+                    }
                     if let Some(Overlay::Pal(p)) = &mut self.overlay {
                         p.sel = (p.sel as i32 + n).clamp(0, p.items.len().saturating_sub(1) as i32) as usize;
                         self.preview();

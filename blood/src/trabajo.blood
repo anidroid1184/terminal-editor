@@ -113,17 +113,22 @@ pub fn all_exts(conf: str, home: str) -> Vec<Ext> needs { std.sys.Fs } {
     v
 }
 /// Hace un pedido y devuelve las respuestas, en orden.
-pub fn do_job(j: Job, conf: str, home: str, shop: str) -> Vec<Msg> needs { std.sys.Fs, std.sys.Process } {
+pub fn do_job(j: Job, at: Places) -> Vec<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     match j {
         .Index(root) => [.Index(index_files(root))],
         .Grep(root, q, id) => [.Found(id, grep_files(root, q))],
         .Git(root) => [git_state(root)],
-        .Exts => [.Exts(all_exts(conf, home))],
-        .Store(q, id) => [.Store(id, store_search(shop, q))],
+        .Exts => [.Exts(all_exts(at.conf, at.home))],
+        .Store(q, id) => [.Store(id, store_search(at.shop, q))],
+        .Usage(w) => {
+            let r = usage(at, w)
+            [.Usage(r.0, r.1)]
+        },
+        .Connect => [.Connected(connect_claude(at))],
         .Install(id) => {
-            let r = store_install(shop, id, join(conf, "extensiones"))
+            let r = store_install(at.shop, id, join(at.conf, "extensiones"))
             let out: Vec<Msg> = []
-            if r is .Ok(_) { out.push(.Exts(all_exts(conf, home))) }
+            if r is .Ok(_) { out.push(.Exts(all_exts(at.conf, at.home))) }
             out.push(.Installed(r))
             out
         },

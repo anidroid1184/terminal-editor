@@ -1,6 +1,6 @@
 # tx
 
-Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto y extensiones de la tienda.
+Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto, extensiones de la tienda y el uso semanal de tus herramientas de IA.
 
 ![Un archivo de Rust abierto en tx, con el explorador a la izquierda](docs/captura.png)
 
@@ -57,6 +57,7 @@ En la versión de Blood el comando es `txb`; lo demás es igual.
 | Ctrl+E | Explorador: `n` crea, `r` renombra, `d` borra |
 | Ctrl+J | Terminal |
 | Alt+X | Buscar e instalar extensiones |
+| Alt+U | Uso semanal de tus herramientas de IA |
 | F5 | Ejecutar el archivo abierto |
 | Ctrl+F / Ctrl+R | Buscar / reemplazar |
 | F6 | Logos de Nerd Font o insignias de dos letras |
@@ -90,6 +91,28 @@ fn saludar() {
 ```
 
 Funciones disponibles: `text`, `set_text`, `selection`, `replace_selection`, `file`, `language`, `folder`, `line`, `message`, `terminal`, `open`, `command` y `quote`. Una extensión puede ejecutar comandos en tu terminal, así que instala solo las que conozcas.
+
+## Uso de IA
+
+**Alt+U** muestra cuánto has usado cada herramienta en los últimos 7 días: tokens por día, modelos y límites del plan. Lo mismo sale en la línea de comandos con `tx uso`.
+
+```
+Codex        30 mil tokens en 7 días, más 160 mil de caché
+  Semana   ███████████████████░░░░░  78 %  se reinicia en 3 días 11 h
+  5 horas  ███░░░░░░░░░░░░░░░░░░░░░  12 %  se reinicia en 1 h 57 min
+```
+
+| Herramienta | Tokens por día | Límites del plan | De dónde sale |
+| --- | --- | --- | --- |
+| Claude Code | Sí | Sí, con `tx uso conectar` | `~/.claude/projects` y su barra de estado |
+| Codex | Sí | Sí | `~/.codex/sessions` |
+| Gemini CLI | Sí | No los guarda | `~/.gemini/tmp` |
+| Cursor | Sí, con un CSV exportado | No | El CSV en `~/Descargas` o `~/Downloads` |
+
+- **Claude Code** solo entrega los porcentajes a su [barra de estado](https://code.claude.com/docs/en/statusline), y solo en planes Pro o superiores. `tx uso conectar` agrega esa barra a `~/.claude/settings.json` sin tocar lo demás. Si ya tienes una propia, no la reemplaza.
+- **Cursor** no ofrece una forma oficial de leer el uso de una cuenta personal. En [cursor.com/dashboard](https://cursor.com/dashboard) abre Usage, pulsa Export CSV y deja el archivo en Descargas.
+
+Todo se lee de tu equipo y nada se envía a internet. Los tokens cuentan solo lo hecho en ese equipo; los porcentajes son de toda la cuenta.
 
 ## Clonar y compilar
 

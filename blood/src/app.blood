@@ -101,11 +101,11 @@ pub struct Item { icon: Option<Icon> = .None, label: str, detail: str = "", hits
 @derive(Copy, Eq)
 pub enum PalMode { Any, Themes, Store, Exts }
 pub enum Ask { Nothing, SaveAs(u64), NewFile(str), Rename(str) }
-pub enum Yes { SaveClose(u64), DropClose(u64), SaveQuit, Quit, Delete(str), Uninstall(str), Overwrite(u64), Reload(u64), No }
+pub enum Yes { SaveClose(u64), DropClose(u64), SaveQuit, Quit, Delete(str), Uninstall(str), Overwrite(u64), Reload(u64), Connect, No }
 pub struct Opt { label: str, y: Yes }
 
 @derive(Copy, Eq)
-pub enum Over { Closed, Pal, Prompt, Confirm }
+pub enum Over { Closed, Pal, Prompt, Confirm, Usage }
 /// Lo que se muestra encima del editor: la paleta, una pregunta o un aviso.
 pub struct Overlay {
     kind: Over = .Closed,
@@ -119,6 +119,9 @@ pub struct Overlay {
     text: str = "",
     ask: Ask = .Nothing,
     opts: Vec<Opt> = [],
+    /// Uso de IA: las líneas y si falta conectar Claude Code.
+    lines: Vec<UseLine> = [],
+    connect: bool = false,
 }
 pub struct Find { on: bool = false, q: Input = Input {}, to: Input = Input {}, replacing: bool = false, in_to: bool = false, active: bool = false }
 pub struct CompItem { word: str, kind: str, snip: Option<Snip> = .None }
@@ -132,7 +135,7 @@ pub struct GitFile { path: str, k: u8 }
 pub struct Found { path: str, line: u64, text: str }
 
 /// Trabajo que se hace por fuera del hilo que dibuja.
-pub enum Job { Index(str), Grep(str, str, u64), Git(str), Exts, Store(str, u64), Install(str) }
+pub enum Job { Index(str), Grep(str, str, u64), Git(str), Exts, Store(str, u64), Install(str), Usage(u64), Connect }
 pub enum Msg {
     Index(Vec<str>),
     Found(u64, Vec<Found>),
@@ -140,6 +143,8 @@ pub enum Msg {
     Exts(Vec<Ext>),
     Store(u64, Result<Vec<StoreItem>, str>),
     Installed(Result<Installed, str>),
+    Usage(Vec<UseLine>, bool),
+    Connected(Option<str>),
 }
 pub struct NewTerm { id: u64, cols: u64, rows: u64 }
 
@@ -576,6 +581,7 @@ priv fn App.yes(mut a: App, y: Yes) needs { std.sys.Fs } {
             for i in 0..a.docs.len() { if a.docs[i].dirty() && !a.save(i, false) { return } }
             a.quit = true
         },
+        .Connect => a.jobs.push(.Connect),
         .Uninstall(d) => {
             // Solo se borra dentro de la carpeta del editor, nunca las de VS Code.
             if dir_of(d) != join(a.conf, "extensiones") {
@@ -654,6 +660,14 @@ pub fn App.msg(mut a: App, m: Msg) needs { std.sys.Fs } {
         .Found(id, v) => if id == a.grep_id {
             a.grep = v.clone()
             a.filter(false)
+        },
+        .Usage(v, c) => if a.over.kind == .Usage {
+            a.over.lines = v.clone()
+            a.over.connect = c
+        },
+        .Connected(e) => match e {
+            .None => a.say("Conectado. Los porcentajes aparecen cuando Claude Code responda de nuevo"),
+            .Some(s) => a.err("No se conectó: $s"),
         },
         .Store(id, r) => if id == a.store_id {
             a.store.clear()
@@ -1174,6 +1188,12 @@ pub fn App.run(mut a: App, id: str) needs { std.sys.Fs } {
         },
         "exts" => a.palette("", .Exts),
         "store" => a.palette("", .Store),
+        "usage" => {
+            a.comp.on = false
+            a.over = Overlay { kind: .Usage }
+            a.jobs.push(.Usage(umin(sub(a.grid.w, 8), 72)))
+        },
+        "usage-claude" => a.confirm("Conectar Claude Code", "Claude Code le pasará tus porcentajes de 5 horas y de la semana a este editor, y los mostrará en su barra de estado. Se agrega una línea a ~/.claude/settings.json.", [opt("Conectar", .Connect), opt("Cancelar", .No)]),
         "refresh" => {
             a.refresh()
             a.jobs.push(.Exts)
@@ -1204,7 +1224,7 @@ pub fn App.paste(mut a: App, s: str) needs { std.sys.Fs } {
             return
         },
         .Confirm => return,
-        .Closed => {},
+        .Closed | .Usage => {},
     }
     if a.focus == .Term {
         if a.term_tab < a.terms.len() { a.terms[a.term_tab].paste(s) }
@@ -1271,7 +1291,7 @@ pub fn App.key(mut a: App, k: Key) needs { std.sys.Fs } {
             _ => "",
         }
     } else if alt {
-        match c { 102 => "grep", 111 => "symbols", 120 => "store", _ => "" }
+        match c { 102 => "grep", 111 => "symbols", 117 => "usage", 120 => "store", _ => "" }
     } else {
         ""
     }
@@ -1502,6 +1522,17 @@ priv fn App.overlay_key(mut a: App, k: Key) needs { std.sys.Fs } {
     }
     match a.over.kind {
         .Closed => {},
+        .Usage => {
+            let n = sub(a.over.lines.len(), 1)
+            match k.k {
+                K_DOWN => { a.over.top = moved(a.over.top, 1, n) },
+                K_UP => { a.over.top = moved(a.over.top, -1, n) },
+                K_PGDN => { a.over.top = moved(a.over.top, 10, n) },
+                K_PGUP => { a.over.top = moved(a.over.top, -10, n) },
+                K_ENTER => if a.over.connect { a.run("usage-claude") },
+                _ => if k.k == K_F + 1 { a.run("commands") },
+            }
+        },
         .Pal => {
             let n = umax(a.over.items.len(), 1)
             if k.k == K_ENTER {
@@ -1573,6 +1604,8 @@ pub fn App.wheel(mut a: App, n: i64, x: u64, y: u64) needs { std.sys.Fs } {
         .Item(_) | .Overlay => if a.over.kind == .Pal {
             a.over.sel = moved(a.over.sel, n, sub(a.over.items.len(), 1))
             a.preview()
+        } else if a.over.kind == .Usage {
+            a.over.top = moved(a.over.top, n * 3, sub(a.over.lines.len(), 1))
         },
         .Editor | .Scroll | .Comp(_) => {
             a.comp.on = false

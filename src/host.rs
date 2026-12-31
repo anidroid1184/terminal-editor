@@ -31,6 +31,8 @@ pub enum Msg {
     Store(u64, Result<Vec<StoreItem>, String>),
     /// Carpeta de la extensión instalada y un resumen de lo que trae.
     Installed(Result<(String, String), String>),
+    /// Informe de uso de IA y si falta conectar Claude Code.
+    Usage(Vec<crate::uso::Line>, bool),
     Term(usize, Vec<u8>),
     TermExit(usize),
 }
@@ -56,6 +58,8 @@ pub trait Host {
     fn exts(&self);
     fn store(&self, q: &str, id: u64);
     fn install(&self, id: &str);
+    fn usage(&self, width: usize);
+    fn connect_claude(&self) -> Res<()>;
     fn uninstall(&self, dir: &Path) -> Res<()>;
     fn shell(&self, id: usize, cwd: &Path, cols: u16, rows: u16) -> Res<Box<dyn Shell>>;
     fn copy(&self, s: &str);

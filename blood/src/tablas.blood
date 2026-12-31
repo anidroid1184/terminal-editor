@@ -133,6 +133,8 @@ pub fn commands() -> Vec<Command> {
         Command { id: "theme", title: "Cambiar tema de color", keys: "" },
         Command { id: "icons", title: "Cambiar entre iconos Nerd Font e insignias", keys: "F6" },
         Command { id: "store", title: "Extensiones: buscar e instalar de la tienda", keys: "Alt+X" },
+        Command { id: "usage", title: "Uso de IA: Claude Code, Codex, Gemini y Cursor", keys: "Alt+U" },
+        Command { id: "usage-claude", title: "Uso de IA: conectar Claude Code para ver tus límites", keys: "" },
         Command { id: "exts", title: "Extensiones: ver y quitar las instaladas", keys: "" },
         Command { id: "refresh", title: "Recargar explorador y Git", keys: "" },
         Command { id: "quit", title: "Salir", keys: "Ctrl+Q" },

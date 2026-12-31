@@ -108,6 +108,13 @@ impl Host for Web {
         self.0.borrow_mut().out.push_back(Msg::Store(id, Err("la demo no se conecta a la tienda; en tu computador sí".into())));
     }
     fn install(&self, _: &str) {}
+    fn usage(&self, _: usize) {
+        let l = |s: &str| vec![(s.to_string(), crate::uso::Tone::Dim)];
+        self.0.borrow_mut().out.push_back(Msg::Usage(vec![l("La demo no puede leer tu equipo."), l("En tu computador verás aquí Claude Code, Codex, Gemini CLI y Cursor.")], false));
+    }
+    fn connect_claude(&self) -> Res<()> {
+        Err("la demo no puede cambiar tu equipo".into())
+    }
     fn uninstall(&self, _: &Path) -> Res<()> {
         Ok(())
     }

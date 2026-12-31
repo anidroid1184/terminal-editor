@@ -1,0 +1,476 @@
+/// Uso semanal de las herramientas de IA: Claude Code, Codex, Gemini CLI y Cursor.
+/// Todo sale de archivos que ya están en el equipo; nada se envía a ninguna parte.
+namespace txb
+
+/// Un límite del plan, tal como lo informa la propia herramienta.
+pub struct Limit { label: str, pct: f64, reset: i64, min: i64 = 0 }
+priv struct Row { ts: i64, fresh: u64, cache: u64, model: str }
+pub struct Tool {
+    name: str,
+    /// Se encontraron archivos de la herramienta en este equipo.
+    found: bool = false,
+    limits: Vec<Limit> = [],
+    /// Cuándo se vieron los límites, en segundos.
+    seen: i64 = 0,
+    notes: Vec<str> = [],
+    rows: Map<str, Row> = Map.new(),
+}
+@derive(Copy, Eq)
+pub enum Tone { Text, Dim, Accent, Warn, Bad, Title }
+pub struct UseBit { s: str, tone: Tone }
+pub struct UseLine { bits: Vec<UseBit> = [] }
+/// Dónde busca cada cosa; se arma al arrancar porque los otros hilos no leen el entorno.
+pub struct Places { conf: str, home: str, shop: str, claude: str, codex: str }
+
+priv fn jv(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+priv fn jn(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+priv fn ji(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+priv fn jf(v: std.json.Value, key: str) -> Option<f64> { if v.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+priv fn jparse(s: str) -> Option<std.json.Value> { (try std.json.Value.parse(s)).ok() }
+priv fn bare(s: str, prefix: str) -> str { if s.starts_with(prefix) { tail(s, prefix.len()) } else { s.clone() } }
+priv fn floor_div(a: i64, b: i64) -> i64 { if a < 0 { (a - b + 1) / b } else { a / b } }
+
+/// "2026-01-31T09:08:07.123Z" a segundos desde 1970.
+pub fn epoch(s: str) -> Option<i64> {
+    let y = digits(s, 0, 4)?
+    let m = digits(s, 5, 7)?
+    let d = digits(s, 8, 10)?
+    if m <= 2 {
+        y -= 1
+        m += 9
+    } else {
+        m -= 3
+    }
+    let era = y / 400
+    let yoe = y - era * 400
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1 - 719_468
+    .Some(days * 86_400 + (digits(s, 11, 13) ?? 0) * 3600 + (digits(s, 14, 16) ?? 0) * 60 + (digits(s, 17, 19) ?? 0))
+}
+priv fn digits(s: str, a: u64, b: u64) -> Option<i64> {
+    if s.len() < b { return .None }
+    let n: i64 = 0
+    for i in a..b {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_i64()
+    }
+    .Some(n)
+}
+/// Una misma respuesta puede estar escrita varias veces: queda la más completa.
+priv fn Tool.add(mut t: Tool, key: str, r: Row) {
+    if t.rows.get_cloned_str(key) is .Some(o) { if o.fresh + o.cache >= r.fresh + r.cache { return } }
+    t.rows.insert(key.clone(), r.clone())
+}
+/// Una conversación de Claude Code (`~/.claude/projects/**/*.jsonl`).
+pub fn Tool.claude(mut t: Tool, text: str) {
+    for l in std.text.split(text, "\n") {
+        if !l.contains("\"usage\"") { continue }
+        let .Some(v) = jparse(l) else { continue }
+        let m = jv(v, "message")
+        let u = jv(m, "usage")
+        let model = js(m, "model")
+        let id = js(m, "id")
+        let .Some(ts) = epoch(js(v, "timestamp")) else { continue }
+        if id.is_empty() || !u.is_object() || model.starts_with("<") { continue }
+        t.add("$id ${js(v, "requestId")}", Row {
+            ts,
+            fresh: jn(u, "input_tokens") + jn(u, "output_tokens") + jn(u, "cache_creation_input_tokens"),
+            cache: jn(u, "cache_read_input_tokens"),
+            model: bare(model, "claude-"),
+        })
+    }
+}
+/// Lo que guardó `txb uso claude` de la barra de estado de Claude Code.
+pub fn Tool.claude_limits(mut t: Tool, text: str) {
+    let .Some(v) = jparse(text) else { return }
+    t.seen = ji(v, "at")
+    t.limits.clear()
+    for p in [("seven_day", "Semana"), ("five_hour", "5 horas")] {
+        let w = jv(v, p.0)
+        if jf(w, "used_percentage") is .Some(pct) { t.limits.push(Limit { label: p.1.clone(), pct, reset: ji(w, "resets_at") }) }
+    }
+}
+/// Una sesión de Codex (`~/.codex/sessions/**/rollout-*.jsonl`).
+pub fn Tool.codex(mut t: Tool, text: str) {
+    let model = ""
+    let last: u64 = 0
+    for l in std.text.split(text, "\n") {
+        if !l.contains("\"token_count\"") && !l.contains("\"turn_context\"") { continue }
+        let .Some(v) = jparse(l) else { continue }
+        let p = jv(v, "payload")
+        if js(v, "type") == "turn_context" {
+            model = js(p, "model")
+            continue
+        }
+        let .Some(ts) = epoch(js(v, "timestamp")) else { continue }
+        if js(p, "type") != "token_count" { continue }
+        let info = jv(p, "info")
+        let u = jv(info, "last_token_usage")
+        let total = jn(jv(info, "total_token_usage"), "total_tokens")
+        // El mismo conteo se repite cuando solo cambian los límites.
+        if u.is_object() && total != last {
+            last = total
+            let cache = jn(u, "cached_input_tokens")
+            t.add("$ts $total", Row { ts, fresh: sub(jn(u, "input_tokens"), cache) + jn(u, "output_tokens"), cache, model: model.clone() })
+        }
+        let r = jv(p, "rate_limits")
+        let id = js(r, "limit_id")
+        if ts < t.seen || (!id.is_empty() && id != "codex") { continue }
+        let v: Vec<Limit> = []
+        for k in ["primary", "secondary"] {
+            let w = jv(r, k)
+            if jf(w, "used_percent") is .Some(pct) {
+                let min = ji(w, "window_minutes")
+                let label = if min == 0 { "Plan" } else if min == 10_080 { "Semana" } else if min % 1440 == 0 { "${min / 1440} días" } else { "${(min + 30) / 60} horas" }
+                v.push(Limit { label, pct, reset: ji(w, "resets_at"), min })
+            }
+        }
+        if v.is_empty() { continue }
+        v.sort_by(|a, b| b.min.cmp(a.min))
+        t.limits = v
+        t.seen = ts
+    }
+}
+/// Una conversación de Gemini CLI: un solo JSON o uno por línea, según la versión.
+pub fn Tool.gemini(mut t: Tool, text: str) {
+    if jparse(text) is .Some(v) {
+        t.gemini_walk(v)
+        return
+    }
+    for l in std.text.split(text, "\n") {
+        if !l.contains("\"tokens\"") { continue }
+        if jparse(l) is .Some(v) { t.gemini_walk(v) }
+    }
+}
+priv fn Tool.gemini_walk(mut t: Tool, v: std.json.Value) {
+    let k = jv(v, "tokens")
+    let id = js(v, "id")
+    if k.is_object() && !id.is_empty() {
+        if epoch(js(v, "timestamp")) is .Some(ts) {
+            let cache = jn(k, "cached")
+            t.add(id, Row { ts, fresh: sub(jn(k, "input"), cache) + jn(k, "output") + jn(k, "thoughts"), cache, model: bare(js(v, "model"), "gemini-") })
+            return
+        }
+    }
+    match v {
+        .List { items } => for i in 0..items.len() { t.gemini_walk(items[i]) },
+        .Object { values, .. } => for i in 0..values.len() { t.gemini_walk(values[i]) },
+        _ => {},
+    }
+}
+/// El CSV que exporta el panel web de Cursor. Las columnas cambian de lugar entre versiones.
+pub fn Tool.cursor(mut t: Tool, text: str) {
+    let ls = std.text.split(bare(text, "\u{feff}"), "\n")
+    let head = csv(ls[0])
+    let date = column(head, "Date")
+    let model = column(head, "Model")
+    let nums = [column(head, "Output Tokens"), column(head, "Input (w/ Cache Write)"), column(head, "Input (w/o Cache Write)"), column(head, "Cache Read")]
+    if date == 99 || model == 99 || nums[0] == 99 {
+        t.notes.push("El CSV de Cursor no trae las columnas esperadas")
+        return
+    }
+    for i in 1..ls.len() {
+        let f = csv(ls[i])
+        if date >= f.len() { continue }
+        let .Some(ts) = epoch(f[date]) else { continue }
+        let n: Vec<u64> = []
+        for c in nums { n.push(if c < f.len() { number(std.text.replace(f[c], ",", "")) ?? 0 } else { 0 }) }
+        t.add("$i", Row { ts, fresh: n[0] + n[1] + n[2], cache: n[3], model: if model < f.len() { f[model].clone() } else { "" } })
+    }
+}
+priv fn column(head: Vec<str>, s: str) -> u64 { head.find_index { h => h == s } ?? 99 }
+priv fn csv(l: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let q = false
+    for i in 0..l.len() {
+        let c = l.byte(i)
+        if c == 34 {
+            q = !q
+        } else if c == 44 && !q {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+        } else if c != 13 {
+            cur.push_byte(c)
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+pub struct Week { days: Vec<u64>, cache: u64 = 0, models: Vec<(str, u64)> = [] }
+/// Tokens nuevos y leídos de caché por día; el último es hoy.
+pub fn Tool.week(t: Tool, now: i64, zone: i64) -> Week {
+    let today = floor_div(now + zone, 86_400)
+    let w = Week { days: Vec.filled(7, 0) }
+    for e in t.rows.entries() {
+        let r = e.1
+        let ago = today - floor_div(r.ts + zone, 86_400)
+        if ago < 0 || ago > 6 { continue }
+        w.days[(6 - ago).to_u64()] += r.fresh
+        w.cache += r.cache
+        if r.fresh == 0 || r.model.is_empty() { continue }
+        if (w.models.find_index { m => m.0 == r.model }) is .Some(i) { w.models[i].1 += r.fresh } else { w.models.push((r.model.clone(), r.fresh)) }
+    }
+    w.models.sort_by(|a, b| if a.1 == b.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) })
+    w
+}
+/// 1234567 como "1,2 M".
+pub fn short(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let d: u64 = if n < 1_000_000 { 100 } else { 100_000 }
+    let unit = if n < 1_000_000 { "mil" } else { "M" }
+    let t = n / d
+    if t >= 100 || t % 10 == 0 { "${t / 10} $unit" } else { "${t / 10},${t % 10} $unit" }
+}
+/// Un rato en palabras: "2 h 10 min", "3 días 4 h".
+pub fn span(s: i64) -> str {
+    let m = ((if s < 0 { 0 } else { s }) + 59) / 60
+    if m < 60 { return "$m min" }
+    if m < 1440 { return if m % 60 == 0 { "${m / 60} h" } else { "${m / 60} h ${m % 60} min" } }
+    let d = m / 1440
+    let h = m % 1440 / 60
+    let t = "$d ${if d == 1 { "día" } else { "días" }}"
+    if h == 0 { t } else { "$t $h h" }
+}
+priv fn pad(s: str, w: u64) -> str { "$s${std.text.repeat(" ", sub(w, sw(s)))}" }
+priv fn one(s: str, tone: Tone) -> UseLine { UseLine { bits: [UseBit { s: s.clone(), tone }] } }
+/// El informe completo, para la ventana del editor y para `txb uso`.
+pub fn report(tools: Vec<Tool>, now: i64, zone: i64, width: u64) -> Vec<UseLine> {
+    // Columnas más angostas en ventanas pequeñas.
+    let col = clampu(sub(width, 2) / 7, 5, 10)
+    let size: u64 = if width < 64 { 10 } else { 24 }
+    let out: Vec<UseLine> = []
+    for i in 0..tools.len() {
+        let w = tools[i].week(now, zone)
+        let total: u64 = 0
+        let top: u64 = 1
+        for n in w.days {
+            total += n
+            top = umax(top, n)
+        }
+        let l = one(pad(tools[i].name, 13), .Title)
+        if tools[i].found {
+            l.bits.push(UseBit { s: short(total), tone: .Text })
+            l.bits.push(UseBit { s: " tokens en 7 días", tone: .Dim })
+            if w.cache > 0 { l.bits.push(UseBit { s: ", más ${short(w.cache)} de caché", tone: .Dim }) }
+        } else {
+            l.bits.push(UseBit { s: "sin datos en este equipo", tone: .Dim })
+        }
+        out.push(l)
+        for m in tools[i].limits {
+            // Pasada la hora de reinicio, el porcentaje guardado ya no vale.
+            let old = m.reset > 0 && m.reset <= now
+            let pct = if old { 0.0 } else { m.pct }
+            let n = clampu((pct / 100.0 * size.to_f64()).round().to_u64(), if pct > 0.0 { 1 } else { 0 }, size)
+            let p = "${pct.round().to_u64()}"
+            let when = if old { "ya se reinició" } else if m.reset > 0 { "se reinicia en ${span(m.reset - now)}" } else { "" }
+            out.push(UseLine { bits: [
+                UseBit { s: "  ${pad(m.label, 9)}", tone: .Text },
+                UseBit { s: std.text.repeat("█", n), tone: if pct >= 90.0 { .Bad } else if pct >= 70.0 { .Warn } else { .Accent } },
+                UseBit { s: std.text.repeat("░", size - n), tone: .Dim },
+                UseBit { s: " ${std.text.repeat(" ", sub(3, p.len()))}$p %  ", tone: .Text },
+                UseBit { s: when, tone: .Dim },
+            ] })
+        }
+        if !tools[i].limits.is_empty() && now - tools[i].seen > 600 { out.push(one("  Porcentajes vistos hace ${span(now - tools[i].seen)}", .Dim)) }
+        if total > 0 {
+            let a = one("  ", .Text)
+            let b = "  "
+            let c = "  "
+            let today = floor_div(now + zone, 86_400)
+            let blocks = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+            let names = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]
+            for d in 0..7 {
+                let n = w.days[d]
+                a.bits.push(UseBit { s: pad(std.text.repeat(blocks[(n * 8 + top - 1) / top], col / 2), col), tone: .Accent })
+                b = "$b${pad(if d == 6 { "hoy" } else { names[((today + d.to_i64() + 5) % 7).to_u64()] }, col)}"
+                let q = short(n)
+                c = "$c${pad(if col < 8 { std.text.replace(q, " mil", "k") } else { q }, col)}"
+            }
+            out.push(a)
+            out.push(one(b.trim_end(), .Dim))
+            out.push(one(c.trim_end(), .Text))
+            if !w.models.is_empty() {
+                let s = " "
+                for k in 0..umin(w.models.len(), 3) { s = "$s${if k > 0 { " ·" } else { "" }} ${w.models[k].0} ${short(w.models[k].1)}" }
+                out.push(one(s, .Dim))
+            }
+        }
+        for n in tools[i].notes { out.push(one("  $n", .Dim)) }
+        out.push(UseLine {})
+    }
+    out.push(one("Los tokens son los de este equipo. Los porcentajes son de tu cuenta.", .Dim))
+    out
+}
+/// Lo que Claude Code entrega a su barra de estado: qué guardar ("" si nada) y qué mostrar ahí.
+pub fn status(text: str, now: i64) -> (str, str) {
+    let v = jparse(text) ?? .Null
+    let show = js(jv(v, "model"), "display_name")
+    if show.is_empty() { show = "Claude" }
+    let r = jv(v, "rate_limits")
+    let save = "{\"at\":$now"
+    for p in [("five_hour", "5 h"), ("seven_day", "semana")] {
+        let w = jv(r, p.0)
+        if jf(w, "used_percentage") is .Some(x) {
+            show = "$show · ${p.1} ${x.round().to_u64()} %"
+            save = "$save,\"${p.0}\":${w.encode()}"
+        }
+    }
+    (if r.is_object() { "$save}" } else { "" }, show)
+}
+/// Agrega la barra de estado a los ajustes de Claude Code sin tocar nada más del archivo.
+pub fn connect_text(settings: str, exe: str) -> Result<str, str> {
+    let empty = settings.trim_end().is_empty()
+    let v = jparse(if empty { "{}" } else { settings }) ?? .Null
+    if !v.is_object() { return .Err("los ajustes de Claude Code tienen un error de formato") }
+    if jhas(v, "statusLine") {
+        return .Err(if js(jv(v, "statusLine"), "command").ends_with(" uso claude") { "ya está conectado" } else { "ya tienes otra barra de estado en Claude Code y no la voy a reemplazar" })
+    }
+    let cmd: std.json.Value = .Str("'${std.text.replace(exe, "'", "'\\''")}' uso claude")
+    let add = "\n  \"statusLine\": {\"type\":\"command\",\"command\":${cmd.encode()}}"
+    if empty || v.len() == 0 { return .Ok("{$add\n}\n") }
+    let i = seek(settings, 0, "{") + 1
+    .Ok("${settings[0..i]}$add,${tail(settings, i)}")
+}
+
+// ---- lo que toca el disco ----
+pub fn epoch_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+/// Diferencia con UTC en segundos.
+priv fn zone_now() -> i64 needs { std.sys.Process } {
+    let c = std.sys.command("date")
+    c.args = ["+%z"]
+    let o = std.sys.run_bytes(c, 100) catch { _ => return 0 }
+    let s = std.text.from_utf8_lossy(o.stdout)
+    let n = (digits(s, 1, 3) ?? 0) * 3600 + (digits(s, 3, 5) ?? 0) * 60
+    if s.starts_with("-") { -n } else { n }
+}
+priv fn text_of(p: str) -> Option<str> needs { std.sys.Fs } { if (try std.sys.Fs.read(p)).ok() is .Some(b) { .Some(std.text.from_utf8_lossy(b)) } else { .None } }
+/// Los archivos con esa extensión que cambiaron en los últimos 8 días.
+priv fn recent(dir: str, exts: Vec<str>, now: i64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let p = join(dir, e.name)
+        if e.kind == .Dir {
+            recent(p, exts, now, mut out)
+        } else if (exts.any { x => p.ends_with(x) }) {
+            let st = (try std.sys.Fs.stat(p)).ok() ?? { continue }
+            if now - st.modified.ns / 1_000_000_000 < 8 * 86_400 { out.push(p) }
+        }
+    }
+}
+/// El informe de uso y si falta conectar Claude Code para ver sus límites.
+pub fn usage(at: Places, width: u64) -> (Vec<UseLine>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = epoch_now()
+    let c = Tool { name: "Claude Code", found: is_dir(join(at.claude, "projects")) }
+    let files: Vec<str> = []
+    recent(join(at.claude, "projects"), [".jsonl"], now, mut files)
+    for p in files { if text_of(p) is .Some(s) { c.claude(s) } }
+    if text_of(join(at.conf, "uso-claude.json")) is .Some(s) { c.claude_limits(s) }
+    let connect = c.found && c.limits.is_empty()
+    if connect { c.notes.push("Para ver tus límites de la semana, conecta Claude Code") }
+
+    let x = Tool { name: "Codex", found: is_dir(join(at.codex, "sessions")) }
+    files.clear()
+    recent(join(at.codex, "sessions"), [".jsonl"], now, mut files)
+    recent(join(at.codex, "archived_sessions"), [".jsonl"], now, mut files)
+    for p in files { if text_of(p) is .Some(s) { x.codex(s) } }
+
+    let gdir = join(at.home, ".gemini/tmp")
+    let g = Tool { name: "Gemini CLI", found: is_dir(gdir) }
+    files.clear()
+    recent(gdir, [".json", ".jsonl"], now, mut files)
+    for p in files { if p.contains("/chats/") { if text_of(p) is .Some(s) { g.gemini(s) } } }
+
+    // Cursor no deja leer el uso de una cuenta personal: solo se puede exportar a mano.
+    let k = Tool { name: "Cursor" }
+    let last = ""
+    let when: i64 = 0
+    for d in [join(at.home, "Downloads"), join(at.home, "Descargas"), at.conf.clone()] {
+        for e in (try std.sys.Fs.list(d)).ok() ?? [] {
+            if !e.name.contains("usage-events") || !e.name.ends_with(".csv") { continue }
+            let st = (try std.sys.Fs.stat(join(d, e.name))).ok() ?? { continue }
+            if st.modified.ns > when {
+                when = st.modified.ns
+                last = join(d, e.name)
+            }
+        }
+    }
+    if text_of(last) is .Some(s) && !last.is_empty() {
+        k.found = true
+        k.cursor(s)
+        k.notes.push("Exportado hace ${span(now - when / 1_000_000_000)}")
+    } else {
+        k.notes = ["Cursor no deja leerlo solo. En cursor.com/dashboard abre Usage, pulsa", "Export CSV y deja el archivo en Descargas: aparecerá aquí."]
+    }
+    (report([c, x, g, k], now, zone_now(), width), connect)
+}
+/// Conecta Claude Code; devuelve el error, si hubo.
+pub fn connect_claude(at: Places) -> Option<str> needs { std.sys.Fs } {
+    if !is_dir(at.claude) { return .Some("no encontré Claude Code en este equipo") }
+    let p = join(at.claude, "settings.json")
+    let old = ""
+    if exists(p) {
+        let b = std.sys.Fs.read(p) catch { e => return .Some(io_text(e)) }
+        old = std.text.from_utf8_lossy(b)
+    }
+    let exe = (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? join(at.home, ".local/bin/txb")
+    match connect_text(old, exe) {
+        .Err(e) => .Some(e),
+        .Ok(s) => write_file(p, s),
+    }
+}
+
+test "uso: fechas y números" {
+    assert epoch("2026-12-31T21:00:00.000Z") == .Some(1_798_750_800) && epoch("2024-02-29") == .Some(1_709_164_800)
+    assert short(999) == "999" && short(1000) == "1 mil" && short(45_600) == "45 mil" && short(1_250_000) == "1,2 M" && short(999_999) == "999 mil"
+    assert span(7800) == "2 h 10 min" && span(86_400) == "1 día" && span(273_600) == "3 días 4 h" && span(20) == "1 min"
+}
+test "uso: claude no cuenta doble" {
+    let t = Tool { name: "Claude Code" }
+    let s = "basura \"usage\"\n"
+    for p in [("a", 1u64, "31"), ("a", 90, "31"), ("b", 90, "25"), ("c", 90, "24")] {
+        s = "$s{\"timestamp\":\"2026-12-${p.2}T10:00:00.000Z\",\"requestId\":\"r\",\"message\":{\"id\":\"${p.0}\",\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":${p.1},\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":5000}}}\n"
+    }
+    t.claude(s)
+    let w = t.week(1_798_750_800, 0)
+    assert w.days[6] == 200 && w.days[0] == 200 && w.days[1] == 0 && w.cache == 10_000
+    assert w.models.len() == 1 && w.models[0].0 == "opus-5-6"
+    assert t.week(1_798_750_800, 9 * 3600).days[5] == 200
+}
+test "uso: codex, límites y repetidos" {
+    let t = Tool { name: "Codex", found: true }
+    let s = "{\"timestamp\":\"2026-12-31T10:00:00Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-x\"}}\n"
+    for p in [(11u64, 1050u64, 5u64), (12, 1050, 7), (13, 2100, 9)] {
+        s = "$s{\"timestamp\":\"2026-12-31T${p.0}:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"total_tokens\":${p.1}},\"last_token_usage\":{\"input_tokens\":1000,\"cached_input_tokens\":800,\"output_tokens\":50}},\"rate_limits\":{\"primary\":{\"used_percent\":${p.2}.0,\"window_minutes\":300,\"resets_at\":1798754400},\"secondary\":{\"used_percent\":91.4,\"window_minutes\":10080,\"resets_at\":1798700000}}}}\n"
+    }
+    t.codex(s)
+    let w = t.week(1_798_750_800, 0)
+    assert w.days[6] == 500 && w.cache == 1600 && w.models[0].0 == "gpt-x"
+    assert t.limits.len() == 2 && t.limits[0].label == "Semana" && t.limits[1].pct == 9.0
+    let r = report([t], 1_798_750_800, 0, 72)
+    assert r[1].bits[4].s == "ya se reinició" && r[2].bits[4].s == "se reinicia en 1 h"
+}
+test "uso: gemini y cursor" {
+    let m = r##"{"id":"1","timestamp":"2026-12-31T01:00:00Z","type":"gemini","model":"gemini-3-pro","tokens":{"input":100,"output":5,"cached":60,"thoughts":3,"total":108}}"##
+    for s in ["{\"messages\":[$m]}", "{\"sessionId\":\"x\"}\n$m\n$m"] {
+        let t = Tool { name: "Gemini CLI" }
+        t.gemini(s)
+        assert t.week(1_798_750_800, 0).days[6] == 48
+    }
+    let t = Tool { name: "Cursor" }
+    t.cursor("\u{feff}Date,Kind,Model,Max Mode,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost\r\n\"2026-12-30T05:00:00.000Z\",\"Included\",\"auto, x\",\"No\",\"10\",\"1,020\",\"7\",\"30\",\"1067\",\"0.1\"\r\n")
+    let w = t.week(1_798_750_800, 0)
+    assert w.days[5] == 1060 && w.models[0].0 == "auto, x"
+}
+test "uso: conectar respeta los ajustes" {
+    assert connect_text("{ // no\n}", "x").is_err()
+    let r = connect_text("{\n  \"model\": \"opus\"\n}\n", "/home/ana maría/txb").ok() ?? ""
+    assert r.ends_with("\n  \"model\": \"opus\"\n}\n") && r.contains("'/home/ana maría/txb' uso claude")
+    assert connect_text(r, "x") == .Err("ya está conectado")
+    assert jparse(connect_text("", "x").ok() ?? "").is_some() && jparse(connect_text("{ }", "x").ok() ?? "").is_some()
+    let s = status(r##"{"model":{"display_name":"Opus"},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":5},"seven_day":{"used_percentage":41.2,"resets_at":9}}}"##, 7)
+    assert s.1 == "Opus · 5 h 24 % · semana 41 %"
+    let t = Tool { name: "Claude Code" }
+    t.claude_limits(s.0)
+    assert t.seen == 7 && t.limits[0].pct == 41.2 && t.limits[1].reset == 5
+    assert status("{}", 7).1 == "Claude" && status("{}", 7).0 == ""
+}

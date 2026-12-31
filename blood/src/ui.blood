@@ -463,6 +463,24 @@ priv fn App.draw_overlay(mut a: App, mut g: Grid, t: Theme) {
         a.draw_palette(mut g, x, w, bg, t)
         return
     }
+    if a.over.kind == .Usage {
+        if a.over.lines.is_empty() { a.over.lines = [UseLine { bits: [UseBit { s: "Leyendo el uso de tus herramientas…", tone: .Dim }] }] }
+        let n = a.over.lines.len()
+        let rows = umax(umin(n, sub(g.h, 6)), 1)
+        a.over.top = umin(a.over.top, sub(n, rows))
+        a.panel(mut g, rc(x, 1, w, rows + 4), bg, t)
+        let _ = g.put(x + 2, 2, max, "Uso de IA", t.accent, bg, BOLD)
+        let hint = if a.over.connect { "Enter conecta Claude Code · Esc cierra" } else if n > rows { "↑ ↓ mueve · Esc cierra" } else { "Esc cierra" }
+        let _ = g.put(umax(sub(max, sw(hint)), x + 13), 2, max, hint, t.dim, bg, 0)
+        for i in 0..rows {
+            let c = x + 2
+            for b in a.over.lines[a.over.top + i].bits {
+                let color = match b.tone { .Dim => t.dim, .Accent => t.accent, .Warn => t.modi, .Bad => t.del, _ => t.fg }
+                c = g.put(c, 4 + i, max, b.s, color, bg, if b.tone == .Title { BOLD } else { 0 })
+            }
+        }
+        return
+    }
     if a.over.kind == .Prompt {
         a.panel(mut g, rc(x, 2, w, 5), bg, t)
         let _ = g.put(x + 2, 3, max, a.over.title, t.accent, bg, BOLD)
