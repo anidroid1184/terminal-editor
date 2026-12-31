@@ -18,6 +18,8 @@ Hay dos versiones que hacen lo mismo:
 
 VS Code es cómodo pero pesado: tarda en abrir y ocupa mucha memoria. Los editores de terminal son rápidos, pero casi todos piden aprender otra forma de escribir. tx busca lo mejor de los dos: atajos conocidos (Ctrl+S, Ctrl+Z, Ctrl+P), archivos a la vista, temas y lenguajes de la tienda, y nada de espera. Todo lo que no recuerdes se encuentra con **F1**.
 
+También es un experimento de terminal para trabajar con IA. Ese trabajo suele repartirse entre el editor, una consola con Claude Code o Codex y la página de cada servicio para saber cuánto uso queda. Aquí todo cabe en una ventana: abres esas herramientas en la terminal integrada y ves el uso de la semana con **Alt+U**.
+
 La segunda versión está hecha en [Blood](https://github.com/anomalyco/blood), un lenguaje nuevo. Escribir el mismo programa en los dos permite comparar los lenguajes con algo real y no con un ejemplo de juguete.
 
 ## Instalar
