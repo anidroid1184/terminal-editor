@@ -1,20 +1,42 @@
 # tx
 
-Un editor de código que vive en la terminal. Explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto y extensiones, en un solo archivo de unos 5 MB hecho en Rust.
+Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto y extensiones de la tienda.
 
-No tiene modos como vim: los atajos son los de siempre (Ctrl+S, Ctrl+Z, Ctrl+P) y todo lo demás se encuentra con **F1**.
+![Un archivo de Rust abierto en tx, con el explorador a la izquierda](docs/captura.png)
+
+Hay dos versiones que hacen lo mismo:
+
+| | Rust | Blood |
+| --- | --- | --- |
+| Comando | `tx` | `txb` |
+| Código | [`src/`](src) | [`blood/src/`](blood/src) |
+| Linux y macOS | Sí | Sí, menos Mac con Intel |
+| Android (Termux) y Windows | Sí | No |
+| Extensiones propias en Rhai | Sí | No: trae incluidas las herramientas de texto y ejecutar archivo |
+
+## Por qué existe
+
+VS Code es cómodo pero pesado: tarda en abrir y ocupa mucha memoria. Los editores de terminal son rápidos, pero casi todos piden aprender otra forma de escribir. tx busca lo mejor de los dos: atajos conocidos (Ctrl+S, Ctrl+Z, Ctrl+P), archivos a la vista, temas y lenguajes de la tienda, y nada de espera. Todo lo que no recuerdes se encuentra con **F1**.
+
+La segunda versión está hecha en [Blood](https://github.com/anomalyco/blood), un lenguaje nuevo. Escribir el mismo programa en los dos permite comparar los lenguajes con algo real y no con un ejemplo de juguete.
 
 ## Instalar
 
-Linux, macOS y Android con [Termux](https://termux.dev):
+Versión en Rust, para Linux, macOS y Android con [Termux](https://termux.dev):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anidroid1184/terminal-editor/main/instalar.sh | sh
 ```
 
-El mismo comando sirve para actualizar. Windows: descarga [tx-x86_64-pc-windows-msvc.exe](https://raw.githubusercontent.com/anidroid1184/terminal-editor/descargas/tx-x86_64-pc-windows-msvc.exe) y ábrelo desde Windows Terminal.
+Versión en Blood, para Linux (Ubuntu 22.04 o más nuevo) y Mac con Apple Silicon:
 
-Con Rust: `cargo install --git https://github.com/anidroid1184/terminal-editor`
+```sh
+curl -fsSL https://raw.githubusercontent.com/anidroid1184/terminal-editor/main/instalar.sh | sh -s -- blood
+```
+
+Pueden convivir, y el mismo comando sirve para actualizar. Quedan en `~/.local/bin`. Para quitarlas, borra `~/.local/bin/tx` o `~/.local/bin/txb`; la configuración está en `~/.config/tx`.
+
+En Windows descarga [tx-x86_64-pc-windows-msvc.exe](https://raw.githubusercontent.com/anidroid1184/terminal-editor/descargas/tx-x86_64-pc-windows-msvc.exe) y ábrelo desde Windows Terminal.
 
 ## Usar
 
@@ -23,6 +45,8 @@ tx                 # abre la carpeta actual
 tx proyecto/       # abre una carpeta
 tx main.py:20      # abre un archivo en la línea 20
 ```
+
+En la versión de Blood el comando es `txb`; lo demás es igual.
 
 | Atajo | Qué hace |
 | --- | --- |
@@ -53,7 +77,7 @@ tx aprovecha los **temas, lenguajes (colores) y snippets**. Los que ya tienes en
 
 No usa la tienda de Microsoft porque sus términos solo la permiten en productos de Microsoft.
 
-Los comandos nuevos se escriben en [Rhai](https://rhai.rs), un lenguaje parecido a JavaScript:
+En la versión de Rust, los comandos nuevos se escriben en [Rhai](https://rhai.rs), un lenguaje parecido a JavaScript:
 
 ```sh
 tx ext nueva mi-extension
@@ -67,25 +91,65 @@ fn saludar() {
 
 Funciones disponibles: `text`, `set_text`, `selection`, `replace_selection`, `file`, `language`, `folder`, `line`, `message`, `terminal`, `open`, `command` y `quote`. Una extensión puede ejecutar comandos en tu terminal, así que instala solo las que conozcas.
 
-## Qué falta
+## Clonar y compilar
 
-- Servidores de lenguaje (LSP): errores mientras escribes, ir a la definición y autocompletado inteligente. Hoy solo completa con palabras del archivo.
-- Varios cursores, pantalla dividida y depurador.
-- Archivos que no estén en UTF-8.
+```sh
+git clone https://github.com/anidroid1184/terminal-editor
+cd terminal-editor
+```
 
-## Desarrollo
+**Rust.** Necesitas [Rust](https://rustup.rs) y nada más:
 
 ```sh
 cargo run -- .
 cargo test
-tx --medir archivo   # cuánto tarda en pintar la primera pantalla
+cargo build --release      # queda en target/release/tx
 ```
 
-La demo de `docs/` es el mismo editor compilado a WebAssembly:
+**Blood.** Necesitas Clang 16 o más nuevo y Blood 0.0.28, que se descarga de [sus versiones publicadas](https://github.com/anomalyco/blood/releases/tag/v0.0.28). El lenguaje cambia rápido, así que otra versión puede pedir ajustes:
 
 ```sh
+cd blood
+blood test
+blood build --release -o txb
+./txb ..
+```
+
+**Demo web.** `docs/` es la versión de Rust compilada a WebAssembly:
+
+```sh
+rustup target add wasm32-unknown-unknown
 cargo build --release --lib --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/tx.wasm docs/
+python3 -m http.server -d docs
 ```
+
+Cada cambio en `main` se prueba y compila en GitHub Actions. Los binarios quedan en la rama [`descargas`](https://github.com/anidroid1184/terminal-editor/tree/descargas), de donde los baja el instalador, que revisa su firma SHA-256.
+
+## Cómo está hecho
+
+- **Pinta primero.** La primera pantalla sale antes de recorrer el proyecto, leer Git o cargar extensiones. Eso ocurre en otros hilos.
+- **Escribe solo lo que cambia.** Compara cada pantalla con la anterior y manda a la terminal únicamente las celdas distintas.
+- **Colorea lo visible.** Abrir un archivo de 50 MB no obliga a analizarlo entero.
+- **No pierde trabajo.** Si se cierra la ventana, lo que no guardaste queda en `~/.config/tx/recuperado`.
+
+Tiempo hasta la primera pantalla, medido con `--medir` en una máquina Linux de prueba:
+
+| | Rust | Blood |
+| --- | --- | --- |
+| Archivo de código normal | 0,3 ms | 0,6 ms |
+| Archivo de 50 MB | 170 ms | 220 ms |
+| Tamaño del programa | 6 MB | 3,3 MB |
+
+Mide en tu equipo con `tx --medir archivo` o `txb --medir archivo`.
+
+## Planes
+
+- **Diseño:** más temas propios, mejores detalles visuales y una pantalla de inicio con proyectos recientes.
+- **Servidores de lenguaje (LSP):** errores mientras escribes, ir a la definición y autocompletado inteligente. Hoy solo completa con palabras del archivo.
+- **Edición:** varios cursores y pantalla dividida.
+- **Después:** depurador y archivos que no estén en UTF-8.
+
+Si algo falla o quieres proponer una idea, abre un [issue](https://github.com/anidroid1184/terminal-editor/issues).
 
 `docs/iconos.woff2` es un recorte de [Symbols Nerd Font](https://github.com/ryanoasis/nerd-fonts).
