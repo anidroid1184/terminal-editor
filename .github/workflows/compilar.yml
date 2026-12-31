@@ -19,25 +19,27 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, probar: true }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-musl }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, probar: true, ext: .exe }
-          - { os: macos-latest, target: aarch64-apple-darwin, probar: true }
-          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin, probar: true, extra: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }} ${{ matrix.extra }}
       - if: matrix.probar
         run: cargo test
       - run: cargo build --release --target ${{ matrix.target }}
       - if: matrix.probar
         run: ./target/${{ matrix.target }}/release/tx${{ matrix.ext }} --version
-      - run: cp target/${{ matrix.target }}/release/tx${{ matrix.ext }} tx-${{ matrix.target }}${{ matrix.ext }}
+      - run: mkdir listo && cp target/${{ matrix.target }}/release/tx${{ matrix.ext }} listo/tx-${{ matrix.target }}${{ matrix.ext }}
+      # El Mac con Intel sale de la misma máquina: en GitHub esos equipos escasean.
+      - if: matrix.extra
+        run: cargo build --release --target ${{ matrix.extra }} && cp target/${{ matrix.extra }}/release/tx listo/tx-${{ matrix.extra }}
       - uses: actions/upload-artifact@v4
         with:
           name: tx-${{ matrix.target }}
-          path: tx-${{ matrix.target }}${{ matrix.ext }}
+          path: listo/*
           retention-days: 3
   # Los binarios quedan en la rama "descargas", de donde los baja instalar.sh.
   # Es una rama de un solo commit: no engorda el historial del código.

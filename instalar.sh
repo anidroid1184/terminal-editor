@@ -21,7 +21,7 @@ principal() {
   trap 'rm -rf "$tmp"' EXIT
 
   echo "Descargando tx…"
-  curl -fsSL "$base/SHA256SUMS" -o "$tmp/sumas" || falla "no hay conexión con GitHub"
+  curl -fsSL "$base/SHA256SUMS" -o "$tmp/sumas" || falla "GitHub no respondió con los archivos; revisa tu conexión e intenta de nuevo"
   curl -fL --progress-bar "$base/tx-$t" -o "$tmp/tx" || falla "la descarga se cortó"
   quiero=$(awk -v f="tx-$t" '$2 == f { print $1 }' "$tmp/sumas")
   if command -v sha256sum >/dev/null; then tengo=$(sha256sum "$tmp/tx"); else tengo=$(shasum -a 256 "$tmp/tx"); fi
