@@ -1,0 +1,327 @@
+/// Piezas pequeñas que usa todo el editor: posiciones, celdas y texto.
+namespace txb
+
+/// Posición en el texto. `c` cuenta bytes y siempre cae en límite de carácter.
+@derive(Copy, Eq, Show)
+pub struct Pos { l: u64 = 0, c: u64 = 0 }
+
+pub fn lt(a: Pos, b: Pos) -> bool { a.l < b.l || (a.l == b.l && a.c < b.c) }
+pub fn le(a: Pos, b: Pos) -> bool { !lt(b, a) }
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const UNDER: u8 = 4
+
+/// `ch == 0` marca la segunda mitad de un carácter ancho.
+@derive(Copy, Eq, Show)
+pub struct Cell { ch: u32 = 32, fg: u32 = 0, bg: u32 = 0, at: u8 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+pub fn rc(x: u64, y: u64, w: u64, h: u64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.has(r: Rect, x: u64, y: u64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+@derive(std.Default)
+pub struct Grid { w: u64 = 0, h: u64 = 0, cells: Vec<Cell> = [] }
+
+pub fn umin(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn umax(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+/// Resta que no baja de cero.
+pub fn sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+pub fn clampu(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+pub fn Grid.resize(mut g: Grid, w: u64, h: u64) {
+    g.w = w
+    g.h = h
+    g.cells = Vec.filled(w * h, Cell {})
+}
+pub fn Grid.set(mut g: Grid, x: u64, y: u64, c: Cell) {
+    if x < g.w && y < g.h { g.cells[y * g.w + x] = c }
+}
+pub fn Grid.fill(mut g: Grid, r: Rect, fg: u32, bg: u32) {
+    let x1 = umin(r.x + r.w, g.w)
+    let y1 = umin(r.y + r.h, g.h)
+    let y = r.y
+    while y < y1 {
+        let x = r.x
+        while x < x1 {
+            g.cells[y * g.w + x] = Cell { ch: 32, fg, bg, at: 0 }
+            x += 1
+        }
+        y += 1
+    }
+}
+/// Escribe texto sin pasar de la columna `max`. Devuelve la columna final.
+pub fn Grid.put(mut g: Grid, x0: u64, y: u64, max: u64, s: str, fg: u32, bg: u32, at: u8) -> u64 {
+    let x = x0
+    let i: u64 = 0
+    let top = umin(max, g.w)
+    while i < s.len() {
+        let c = ch(s, i)
+        i += clen(s, i)
+        let w = cw(c)
+        if w == 0 || is_ctl(c) { continue }
+        if x + w > top { break }
+        g.set(x, y, Cell { ch: c, fg, bg, at })
+        if w == 2 { g.set(x + 1, y, Cell { ch: 0, fg, bg, at }) }
+        x += w
+    }
+    x
+}
+pub fn Grid.text(g: Grid) -> str {
+    let s = ""
+    for y in 0..g.h {
+        let row = ""
+        for x in 0..g.w {
+            let c = g.cells[y * g.w + x].ch
+            if c != 0 { std.text.push_scalar(mut row, c) }
+        }
+        s.push(row.trim_end_view())
+        s.push("\n")
+    }
+    s
+}
+
+// ---- texto ----
+/// Carácter que empieza en `i`, o 0 al final.
+pub fn ch(s: str, i: u64) -> u32 {
+    if i >= s.len() { return 0 }
+    let b = s.byte(i)
+    if b < 128 { return b.to_u32() }
+    let c: u32 = std.text.decode_char(s, i).c
+    c
+}
+/// Bytes que ocupa el carácter que empieza en `i`.
+pub fn clen(s: str, i: u64) -> u64 {
+    if i >= s.len() { return 1 }
+    let b = s.byte(i)
+    if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+}
+/// Dónde empieza el carácter anterior a `i`.
+pub fn back(s: str, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let j = i - 1
+    while j > 0 && s.byte(j) >= 0x80 && s.byte(j) < 0xc0 { j -= 1 }
+    j
+}
+pub fn before(s: str, i: u64) -> u32 { if i == 0 { 0 } else { ch(s, back(s, i)) } }
+pub fn is_ctl(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+pub fn is_space(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x3000 }
+pub fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+pub fn is_upper(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f) }
+pub fn is_alpha(c: u32) -> bool {
+    if c < 128 { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    if c < 0xc0 { return c == 0xaa || c == 0xb5 || c == 0xba }
+    if c == 0xd7 || c == 0xf7 { return false }
+    // Puntuación, flechas, cajas, símbolos y zona privada no son letras.
+    !(c >= 0x2000 && c < 0x2c00) && !(c >= 0x3000 && c < 0x3040) && !(c >= 0xe000 && c < 0xf900) && !(c >= 0xfe00 && c < 0xfe70) && !(c >= 0xff00 && c < 0xff21) && c < 0x1f000
+}
+pub fn is_word(c: u32) -> bool { is_alpha(c) || is_digit(c) || c == 95 }
+pub fn low(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    if c < 0xc0 { return c }
+    if (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f) { return c + 32 }
+    c
+}
+pub fn cw(c: u32) -> u64 {
+    if c < 128 { return 1 }
+    if c >= 0xe000 && c < 0xf900 { return 1 }
+    if std.text.Char.check(c) is .Some(x) { std.text.char_width(x) } else { 0 }
+}
+pub fn sw(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        n += cw(ch(s, i))
+        i += clen(s, i)
+    }
+    n
+}
+/// Recorta un texto a `w` columnas, con puntos suspensivos si no cabe.
+pub fn clip(s: str, w: u64) -> str {
+    if sw(s) <= w { return s.clone() }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let k = cw(ch(s, i))
+        if n + k + 1 > w { break }
+        n += k
+        i += clen(s, i)
+    }
+    let out = s[0..i].clone()
+    if w > 0 { out.push("…") }
+    out
+}
+/// Bytes de sangría al empezar la línea.
+pub fn lead(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_space(ch(s, i)) { i += clen(s, i) }
+    i
+}
+pub fn at(s: str, i: u64, what: str) -> bool { i + what.len() <= s.len() && std.text.matches_at(s, i, what) }
+/// Primer lugar donde aparece `what` desde `i`, o el largo de `s`.
+pub fn seek(s: str, i: u64, what: str) -> u64 { if i > s.len() { s.len() } else { s.find_from(what, i) ?? s.len() } }
+pub fn tail(s: str, i: u64) -> str { s[i..s.len()].clone() }
+pub fn cut_after(s: str, what: str) -> str {
+    let i = std.text.rfind(s, what) catch { NotFound {} => return s.clone() }
+    tail(s, i + what.len())
+}
+pub fn dir_of(p: str) -> str {
+    let i = std.text.rfind(p, "/") catch { NotFound {} => return "" }
+    if i == 0 { "/" } else { p[0..i].clone() }
+}
+pub fn name_of(p: str) -> str { cut_after(p, "/") }
+pub fn join(a: str, b: str) -> str {
+    if b.starts_with("/") || a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+}
+/// Si `p` está dentro de `dir` (o es la misma carpeta).
+pub fn inside(p: str, dir: str) -> bool {
+    p == dir || (p.starts_with(dir) && (dir.ends_with("/") || (p.len() > dir.len() && p.byte(dir.len()) == 47)))
+}
+
+/// Coincidencias en una línea. Sin mayúsculas en la búsqueda, las ignora.
+pub fn matches(line: str, q: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if q.is_empty() || line.is_empty() { return out }
+    let exact = false
+    let i: u64 = 0
+    while i < q.len() {
+        if is_upper(ch(q, i)) { exact = true }
+        i += clen(q, i)
+    }
+    if exact {
+        i = 0
+        while i < line.len() {
+            let p = seek(line, i, q)
+            if p >= line.len() { break }
+            out.push((p, p + q.len()))
+            i = p + q.len()
+        }
+        return out
+    }
+    let first = ch(q, 0)
+    i = 0
+    while i < line.len() {
+        if low(ch(line, i)) != first {
+            i += clen(line, i)
+            continue
+        }
+        let a = i
+        let b: u64 = 0
+        while b < q.len() && a < line.len() && low(ch(line, a)) == ch(q, b) {
+            a += clen(line, a)
+            b += clen(q, b)
+        }
+        if b >= q.len() {
+            out.push((i, a))
+            i = a
+        } else {
+            i += clen(line, i)
+        }
+    }
+    out
+}
+
+/// Búsqueda por letras salteadas. Devuelve puntaje y letras que coinciden.
+pub fn fuzzy(q: str, s: str) -> Option<(i64, Vec<u64>)> {
+    let want: Vec<u32> = []
+    let i: u64 = 0
+    while i < q.len() {
+        let c = ch(q, i)
+        if !is_space(c) { want.push(fold(c)) }
+        i += clen(q, i)
+    }
+    if want.is_empty() { return .Some((0, [])) }
+    let raw: Vec<u32> = Vec.with_capacity(s.len())
+    let base: u64 = 0
+    i = 0
+    while i < s.len() {
+        let c = ch(s, i)
+        raw.push(c)
+        if c == 47 { base = raw.len() }
+        i += clen(s, i)
+    }
+    if raw.len() < want.len() { return .None }
+    let best: Vec<u64> = []
+    let score: i64 = 0
+    let found = false
+    // Primero como texto seguido, que es lo que la gente suele teclear.
+    i = 0
+    while i + want.len() <= raw.len() {
+        let k: u64 = 0
+        while k < want.len() && fold(raw[i + k]) == want[k] { k += 1 }
+        if k == want.len() {
+            let h: Vec<u64> = []
+            for j in 0..k { h.push(i + j) }
+            let n = points(h, raw, base)
+            if !found || n > score {
+                found = true
+                score = n
+                best = move h
+            }
+        }
+        i += 1
+    }
+    for round in 0u64..2 {
+        let p = if round == 0 { 0 } else { base }
+        let h: Vec<u64> = []
+        for w in want {
+            while p < raw.len() && fold(raw[p]) != w { p += 1 }
+            if p >= raw.len() { break }
+            h.push(p)
+            p += 1
+        }
+        if h.len() == want.len() {
+            let n = points(h, raw, base)
+            if !found || n > score {
+                found = true
+                score = n
+                best = move h
+            }
+        }
+    }
+    if !found { return .None }
+    .Some((score - raw.len().to_i64() / 12, best))
+}
+priv fn fold(c: u32) -> u32 {
+    let c = low(c)
+    match c { 0xe1 => 97, 0xe9 => 101, 0xed => 105, 0xf3 => 111, 0xfa | 0xfc => 117, _ => c }
+}
+priv fn points(h: Vec<u64>, raw: Vec<u32>, base: u64) -> i64 {
+    let n: i64 = 0
+    for j in 0..h.len() {
+        let i = h[j]
+        let start = i == 0 || !(is_alpha(raw[i - 1]) || is_digit(raw[i - 1])) || (is_upper(raw[i]) && !is_upper(raw[i - 1]))
+        n += 1
+        if i >= base { n += 3 }
+        if start { n += 6 }
+        if j > 0 {
+            let d = i - h[j - 1]
+            n += if d == 1 { 8 } else { 0 - umin(d, 4).to_i64() }
+        }
+    }
+    n
+}
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for k in 0u32..3 {
+        let s = k * 8
+        let x = ((a >> s) & 255).to_f64()
+        let y = ((b >> s) & 255).to_f64()
+        out = out | ((x + (y - x) * t + 0.5).to_u32() << s)
+    }
+    out
+}
+
+test "letras salteadas" {
+    assert fuzzy("mb", "src/main.blood") is .Some(_)
+    assert fuzzy("zz", "src/main.blood") is .None
+    assert matches("Hola hola", "hola").len() == 2
+    assert matches("Hola hola", "Hola").len() == 1
+    assert clip("canción larga", 7) == "canció…"
+    assert inside("/a/b", "/a") && !inside("/ab", "/a")
+    assert mix(0, 0xffffff, 0.5) == 0x808080
+}

@@ -1,0 +1,149 @@
+/// Lo que se hace en otros hilos para que la pantalla nunca espere: recorrer
+/// el proyecto, buscar, preguntarle a Git y hablar con la tienda.
+namespace txb
+
+/// Carpetas que nadie quiere ver en una búsqueda.
+priv fn heavy(name: str) -> bool { name is "node_modules" | "target" | "__pycache__" | ".venv" }
+priv fn heavy_path(rel: str) -> bool {
+    if !rel.contains("node_modules") && !rel.contains("target") && !rel.contains("__pycache__") && !rel.contains(".venv") { return false }
+    let ps = std.text.split(rel, "/")
+    for i in 0..ps.len() { if heavy(ps[i]) { return true } }
+    false
+}
+priv fn walker(root: str) -> walk.Walk {
+    let o = walk.Options.from_strs([root.clone()])
+    o.hidden = true
+    for g in ["node_modules/", "target/", "__pycache__/", ".venv/"] { o.excludes.push(walk.Glob.parse(g)) }
+    walk.Walk.new(o)
+}
+pub fn index_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let w = walker(root)
+    while w.next() is .Some(e) {
+        if e.kind == .Dir { continue }
+        let p = e.path.to_str() catch { _ => continue }
+        if heavy_path(e.rel.to_str_lossy()) { continue }
+        out.push(p)
+        if out.len() > 200_000 { break }
+    }
+    out
+}
+pub fn grep_files(root: str, q: str) -> Vec<Found> needs { std.sys.Fs } {
+    let out: Vec<Found> = []
+    for p in index_files(root) {
+        let st = (try std.sys.Fs.stat(p)).ok() ?? { continue }
+        if st.kind != .File || st.len > 4 << 20 { continue }
+        let b = (try std.sys.Fs.read(p)).ok() ?? { continue }
+        let s = std.text.from_utf8_slice(b) catch { _ => continue }
+        let n: u64 = 0
+        let l: u64 = 0
+        let i: u64 = 0
+        while i < s.len() && n < 50 {
+            let e = seek(s, i, "\n")
+            if e - i < 5000 && e > i {
+                let line = s[i..e].clone()
+                if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+                if !matches(line, q).is_empty() {
+                    out.push(Found { path: p.clone(), line: l, text: line })
+                    n += 1
+                }
+            }
+            l += 1
+            i = e + 1
+        }
+        if out.len() > 500 { break }
+    }
+    out
+}
+priv fn git(root: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command("git")
+    c.args = ["--no-optional-locks", "-C", root.clone()]
+    for x in args { c.args.push(x.clone()) }
+    let o = std.sys.run_bytes(c, 64 << 20) catch { _ => return .None }
+    if o.status is .Code { code } && code == 0 { .Some(std.text.from_utf8_lossy(o.stdout)) } else { .None }
+}
+pub fn git_state(root: str) -> Msg needs { std.sys.Process, std.sys.Fs } {
+    let .Some(top) = git(root, ["rev-parse", "--show-toplevel"]) else { return .Git("", []) }
+    let top = top.trim_end()
+    // Git resuelve enlaces simbólicos; se vuelve a la ruta que ve el usuario.
+    let real = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    let branch = ""
+    let v: Vec<GitFile> = []
+    let ps = std.text.split(git(root, ["status", "--porcelain", "-b", "-z", "-unormal"]) ?? "", "\0")
+    let i: u64 = 0
+    while i < ps.len() {
+        let x = ps[i].clone()
+        i += 1
+        if x.starts_with("## ") {
+            let b = tail(x, 3)
+            if b.starts_with("No commits yet on ") { b = tail(b, 18) }
+            branch = b[0..seek(b, 0, "...")].clone()
+            continue
+        }
+        if x.len() < 4 || !at(x, 2, " ") { continue }
+        let k = x[0..2].clone()
+        let g = if k == "??" || k.starts_with("A") { G_NEW } else if k.contains("D") { G_DEL } else { G_MOD }
+        if k.contains("R") || k.contains("C") { i += 1 }
+        let p = join(top, tail(x, 3))
+        if p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+        if inside(p, real) { p = "$root${p[real.len()..p.len()]}" }
+        v.push(GitFile { path: p, k: g })
+    }
+    .Git(branch, v)
+}
+pub fn read_exts(dir: str) -> Vec<Ext> needs { std.sys.Fs } {
+    let out: Vec<Ext> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name.starts_with(".") { continue }
+        let d = join(dir, e.name)
+        let b = (try std.sys.Fs.read(join(d, "package.json"))).ok() ?? { continue }
+        if ext_parse(std.text.from_utf8_lossy(b), d) is .Some(x) { if x.useful() { out.push(x) } }
+    }
+    out
+}
+pub fn all_exts(conf: str, home: str) -> Vec<Ext> needs { std.sys.Fs } {
+    let v = read_exts(join(conf, "extensiones"))
+    // Las propias ganan: una carpeta con el mismo nombre reemplaza a la incluida.
+    for x in move builtin_exts() { if !(v.any { y => y.name == x.name }) { v.push(x) } }
+    if !home.is_empty() {
+        for d in [".vscode/extensions", ".vscode-oss/extensions", ".cursor/extensions", ".vscode-server/extensions"] {
+            for x in move read_exts(join(home, d)) { v.push(x) }
+        }
+    }
+    v
+}
+/// Hace un pedido y devuelve las respuestas, en orden.
+pub fn do_job(j: Job, conf: str, home: str, shop: str) -> Vec<Msg> needs { std.sys.Fs, std.sys.Process } {
+    match j {
+        .Index(root) => [.Index(index_files(root))],
+        .Grep(root, q, id) => [.Found(id, grep_files(root, q))],
+        .Git(root) => [git_state(root)],
+        .Exts => [.Exts(all_exts(conf, home))],
+        .Store(q, id) => [.Store(id, store_search(shop, q))],
+        .Install(id) => {
+            let r = store_install(shop, id, join(conf, "extensiones"))
+            let out: Vec<Msg> = []
+            if r is .Ok(_) { out.push(.Exts(all_exts(conf, home))) }
+            out.push(.Installed(r))
+            out
+        },
+    }
+}
+
+test "índice, búsqueda y extensiones propias sobre archivos reales" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let d = "/tmp/txb-prueba-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$d/node_modules/x")?
+        std.sys.Fs.make_dir_all("$d/extensiones/mia")?
+        assert write_file("$d/a.txt", "uno\r\nDos ñandú\n").is_none()
+        assert write_file("$d/node_modules/x/b.txt", "dos").is_none()
+        assert write_file("$d/extensiones/mia/package.json", r#"{"name":"mia","contributes":{"themes":[{"label":"M","path":"m.json"}]}}"#).is_none()
+        let v = index_files(d)
+        assert v.len() == 2 && v[0] == "$d/a.txt" || v.len() == 2 && v[1] == "$d/a.txt"
+        let f = grep_files(d, "dos")
+        assert f.len() == 1 && f[0].line == 1 && f[0].text == "Dos ñandú"
+        let e = all_exts(d, "")
+        assert e[0].name == "mia" && e.len() == 1 + builtin_exts().len()
+        std.sys.Fs.remove_tree(d)?
+    }
+}

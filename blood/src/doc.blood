@@ -1,0 +1,666 @@
+/// Un archivo abierto: texto, cursor, selección y deshacer.
+namespace txb
+
+pub const TAB: u64 = 4
+
+pub struct Edit { at: Pos, end: Pos, removed: str, inserted: str, prev: Pos, id: u64, typing: bool, chain: bool }
+
+pub struct Doc {
+    path: str = "",
+    lines: Vec<str> = [],
+    crlf: bool = false,
+    bom: bool = false,
+    cur: Pos = Pos {},
+    anchor: Option<Pos> = .None,
+    want: Option<u64> = .None,
+    top: u64 = 0,
+    left: u64 = 0,
+    lang: u64 = 0,
+    lang_id: str = "",
+    indent: str = "    ",
+    mtime: i64 = 0,
+    /// La próxima vez que se dibuje, mover la vista hasta el cursor.
+    follow: bool = true,
+    states: Vec<u32> = [],
+    undos: Vec<Edit> = [],
+    redos: Vec<Edit> = [],
+    next: u64 = 1,
+    saved: u64 = 0,
+    /// 0 sin grupo, 1 grupo sin cambios todavía, 2 grupo con cambios.
+    chain: u8 = 0,
+}
+
+pub fn Doc.new(h: Hl, path: str, src: str) -> Doc {
+    let bom = src.starts_with("\u{feff}")
+    // Solo se tratan como CRLF los archivos donde todas las líneas lo son.
+    let nl = std.text.count(src, "\n")
+    let crlf = nl > 0 && std.text.count(src, "\r\n") == nl
+    let lines = std.text.split(src, if crlf { "\r\n" } else { "\n" })
+    if bom { lines[0] = tail(lines[0], 3) }
+    let d = Doc { path: path.clone(), lines, crlf, bom }
+    d.set_lang(h)
+    d.guess_indent()
+    d
+}
+pub fn Doc.set_lang(mut d: Doc, h: Hl) {
+    d.lang = h.for_file(d.path, d.lines[0])
+    d.lang_id = h.langs[d.lang].id.clone()
+    d.states.clear()
+}
+priv fn Doc.guess_indent(mut d: Doc) {
+    for i in 0..umin(d.lines.len(), 2000) {
+        let l = d.lines[i]
+        if l.starts_with("\t") {
+            d.indent = "\t"
+            return
+        }
+        let n = spaces(l)
+        if (n == 2 || n == 4 || n == 8) && l.len() > n && l.byte(n) != 42 {
+            d.indent = std.text.repeat(" ", n)
+            return
+        }
+    }
+    d.indent = match d.lang_id {
+        "go" | "makefile" => "\t",
+        "javascript" | "typescript" | "html" | "css" | "json" | "yaml" | "vue" => "  ",
+        _ => "    ",
+    }
+}
+priv fn spaces(l: str) -> u64 {
+    let n: u64 = 0
+    while n < l.len() && l.byte(n) == 32 { n += 1 }
+    n
+}
+pub fn Doc.name(d: Doc) -> str { if d.path.is_empty() { "sin título" } else { name_of(d.path) } }
+pub fn Doc.text(d: Doc) -> str { std.text.join(d.lines, "\n") }
+pub fn Doc.bytes(d: Doc) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if d.bom { b.push_str("\u{feff}") }
+    for i in 0..d.lines.len() {
+        if i > 0 { b.push_str(if d.crlf { "\r\n" } else { "\n" }) }
+        b.push_str(d.lines[i])
+    }
+    b
+}
+pub fn Doc.rev(d: Doc) -> u64 { if d.undos.is_empty() { 0 } else { d.undos[d.undos.len() - 1].id } }
+pub fn Doc.dirty(d: Doc) -> bool { d.rev() != d.saved }
+pub fn Doc.mark_saved(mut d: Doc) { d.saved = d.rev() }
+pub fn Doc.end(d: Doc) -> Pos {
+    let l = d.lines.len() - 1
+    Pos { l, c: d.lines[l].len() }
+}
+pub fn Doc.clamp(d: Doc, p: Pos) -> Pos {
+    let l = umin(p.l, d.lines.len() - 1)
+    Pos { l, c: d.lines[l].floor_char_boundary(umin(p.c, d.lines[l].len())) }
+}
+
+// ---- edición ----
+pub fn Doc.slice(d: Doc, a: Pos, b: Pos) -> str {
+    if a.l == b.l { return d.lines[a.l][a.c..b.c].clone() }
+    let s = tail(d.lines[a.l], a.c)
+    for l in a.l + 1..b.l {
+        s.push("\n")
+        s.push(d.lines[l])
+    }
+    s.push("\n")
+    s.push(d.lines[b.l][0..b.c])
+    s
+}
+priv fn Doc.raw(mut d: Doc, a: Pos, b: Pos, text: str) -> Pos {
+    if d.states.len() > a.l + 1 { d.states.truncate(a.l + 1) }
+    if a.l == b.l && !text.contains("\n") {
+        let s = std.text.with_capacity(d.lines[a.l].len() + text.len())
+        s.push(d.lines[a.l][0..a.c])
+        s.push(text)
+        s.push(tail(d.lines[a.l], b.c))
+        d.lines[a.l] = move s
+        return Pos { l: a.l, c: a.c + text.len() }
+    }
+    let suffix = tail(d.lines[b.l], b.c)
+    let fresh = std.text.split(text, "\n")
+    let n = fresh.len()
+    let head = d.lines[a.l][0..a.c].clone()
+    head.push(fresh[0])
+    fresh[0] = move head
+    let end = Pos { l: a.l + n - 1, c: fresh[n - 1].len() }
+    fresh[n - 1].push(suffix)
+    let old = b.l - a.l + 1
+    if n <= old + 4 && old <= n + 4 {
+        // Cambio pequeño: se mueve solo lo necesario.
+        let i: u64 = 0
+        for x in move fresh {
+            if i < old { d.lines[a.l + i] = x } else { let _ = d.lines.insert(a.l + i, x) ?? () }
+            i += 1
+        }
+        while i < old {
+            let _ = d.lines.try_remove(a.l + n)
+            i += 1
+        }
+    } else {
+        let out: Vec<str> = Vec.with_capacity(d.lines.len() + n)
+        let i: u64 = 0
+        let first = true
+        let was = std.mem.take(mut d.lines)
+        for x in move was {
+            if i < a.l || i > b.l {
+                out.push(x)
+            } else if first {
+                first = false
+                for y in fresh { out.push(y.clone()) }
+            }
+            i += 1
+        }
+        d.lines = move out
+    }
+    end
+}
+/// Única puerta para cambiar el texto; así deshacer siempre cuadra.
+pub fn Doc.edit(mut d: Doc, a: Pos, b: Pos, text: str, typing: bool) -> Pos {
+    let removed = d.slice(a, b)
+    if removed.is_empty() && text.is_empty() { return a }
+    let prev = d.cur
+    let end = d.raw(a, b, text)
+    d.redos.clear()
+    d.cur = end
+    d.anchor = .None
+    d.want = .None
+    d.follow = true
+    let n = d.undos.len()
+    if typing && removed.is_empty() && n > 0 && d.rev() != d.saved && d.chain == 0 {
+        let k = n - 1
+        let boundary = is_space(ch(text, 0)) && !is_space(before(d.undos[k].inserted, d.undos[k].inserted.len()))
+        if d.undos[k].typing && d.undos[k].end == a && !boundary {
+            d.undos[k].inserted.push(text)
+            d.undos[k].end = end
+            return end
+        }
+    }
+    let id = d.next
+    d.next += 1
+    let chain = d.chain == 2
+    if d.chain == 1 { d.chain = 2 }
+    d.undos.push(Edit { at: a, end, removed, inserted: text.clone(), prev, id, typing, chain })
+    end
+}
+pub fn Doc.replace(mut d: Doc, a: Pos, b: Pos, text: str) -> Pos { d.edit(a, b, text, false) }
+/// Agrupa varios cambios en un solo paso de deshacer. Se cierra con `ungroup`.
+pub fn Doc.group(mut d: Doc) { d.chain = 1 }
+pub fn Doc.ungroup(mut d: Doc) { d.chain = 0 }
+pub fn Doc.undo(mut d: Doc) -> bool {
+    let any = false
+    loop (go: bool = true) {
+        if !go || d.undos.is_empty() { break }
+        let e = d.undos.try_pop() ?? no_edit()
+        let _ = d.raw(e.at, e.end, e.removed)
+        d.cur = e.prev
+        let more = e.chain
+        d.redos.push(e)
+        any = true
+        continue(more)
+    }
+    d.after_jump()
+    any
+}
+priv fn no_edit() -> Edit { Edit { at: Pos {}, end: Pos {}, removed: "", inserted: "", prev: Pos {}, id: 0, typing: false, chain: false } }
+pub fn Doc.redo(mut d: Doc) -> bool {
+    let any = false
+    loop (go: bool = true) {
+        if !go || d.redos.is_empty() { break }
+        let e = d.redos.try_pop() ?? no_edit()
+        let b = end_of(e.at, e.removed)
+        d.cur = d.raw(e.at, b, e.inserted)
+        d.undos.push(e)
+        any = true
+        let n = d.redos.len()
+        continue(n > 0 && d.redos[n - 1].chain)
+    }
+    d.after_jump()
+    any
+}
+priv fn end_of(a: Pos, s: str) -> Pos {
+    let i = std.text.rfind(s, "\n") catch { NotFound {} => return Pos { l: a.l, c: a.c + s.len() } }
+    Pos { l: a.l + std.text.count(s, "\n"), c: s.len() - i - 1 }
+}
+priv fn Doc.after_jump(mut d: Doc) {
+    d.anchor = .None
+    d.want = .None
+    d.follow = true
+    d.cur = d.clamp(d.cur)
+}
+pub fn Doc.sel(d: Doc) -> Option<(Pos, Pos)> {
+    match d.anchor {
+        .None => .None,
+        .Some(a) => if a == d.cur { .None } else if lt(a, d.cur) { .Some((a, d.cur)) } else { .Some((d.cur, a)) },
+    }
+}
+pub fn Doc.has_sel(d: Doc) -> bool { d.sel().is_some() }
+/// Lo seleccionado, o el cursor dos veces.
+pub fn Doc.span(d: Doc) -> (Pos, Pos) { d.sel() ?? (d.cur, d.cur) }
+pub fn Doc.sel_text(d: Doc) -> str {
+    let (a, b) = d.span()
+    d.slice(a, b)
+}
+pub fn Doc.insert(mut d: Doc, s: str) {
+    let (a, b) = d.span()
+    let _ = d.edit(a, b, s, false)
+}
+priv fn closer(c: u32) -> u32 { match c { 40 => 41, 91 => 93, 123 => 125, 34 | 39 | 96 => c, _ => 0 } }
+pub fn chr(c: u32) -> str { std.text.from_scalar(c) }
+pub fn Doc.type_char(mut d: Doc, c: u32) {
+    let next = ch(d.lines[d.cur.l], d.cur.c)
+    let prev = before(d.lines[d.cur.l], d.cur.c)
+    let q = closer(c)
+    let cs = chr(c)
+    if d.sel() is .Some(r) {
+        if q != 0 {
+            // Rodear la selección en vez de borrarla.
+            let t = d.slice(r.0, r.1)
+            let _ = d.edit(r.0, r.1, "$cs$t${chr(q)}", false)
+            return
+        }
+    } else {
+        let quote = c == 34 || c == 39 || c == 96
+        if next == c && (quote || c == 41 || c == 93 || c == 125) {
+            d.cur.c += 1
+            d.want = .None
+            return
+        }
+        let room = next == 0 || is_space(next) || next == 41 || next == 93 || next == 125 || next == 44 || next == 59
+        if q != 0 && room && !(quote && (is_word(prev) || prev == c || prev == 38 || prev == 60)) {
+            let p = d.cur
+            let _ = d.edit(p, p, "$cs${chr(q)}", false)
+            d.cur.c -= 1
+            return
+        }
+        if c == 125 && d.cur.c > 0 && lead(d.lines[d.cur.l]) >= d.cur.c {
+            let ind = d.lines[d.cur.l][0..d.cur.c].clone()
+            let keep = if ind.ends_with(d.indent) { ind[0..ind.len() - d.indent.len()].clone() } else { ind }
+            let cur = d.cur
+            let _ = d.edit(Pos { l: cur.l, c: 0 }, cur, "$keep}", false)
+            return
+        }
+    }
+    let (a, b) = d.span()
+    let _ = d.edit(a, b, cs, true)
+}
+pub fn Doc.newline(mut d: Doc) {
+    let (a, b) = d.span()
+    let n = umin(lead(d.lines[a.l]), a.c)
+    let ind = d.lines[a.l][0..n].clone()
+    let left = d.lines[a.l][0..a.c].trim_end()
+    let prev = before(left, left.len())
+    let next = ch(d.lines[b.l], b.c)
+    let opens = prev == 123 || prev == 91 || prev == 40 || (prev == 58 && (d.lang_id == "python" || d.lang_id == "yaml"))
+    if opens && (next == 125 || next == 93 || next == 41) {
+        let one = "\n$ind${d.indent}"
+        let _ = d.edit(a, b, "$one\n$ind", false)
+        d.cur = Pos { l: a.l + 1, c: one.len() - 1 }
+    } else {
+        let extra = if opens { d.indent.clone() } else { "" }
+        let _ = d.edit(a, b, "\n$ind$extra", false)
+    }
+}
+pub fn Doc.backspace(mut d: Doc, word: bool) {
+    if d.sel() is .Some(r) {
+        let _ = d.edit(r.0, r.1, "", false)
+        return
+    }
+    let p = d.cur
+    let prev = before(d.lines[p.l], p.c)
+    let next = ch(d.lines[p.l], p.c)
+    let a = if word { d.word_left(p) } else { d.left_of(p) }
+    let b = p
+    if !word && prev != 0 && closer(prev) == next && next != 0 {
+        b.c += 1
+    } else if !word && p.c > 0 && spaces(d.lines[p.l]) >= p.c && d.indent.starts_with(" ") {
+        let u = d.indent.len()
+        a.c = (p.c - 1) / u * u
+    }
+    let _ = d.edit(a, b, "", false)
+}
+pub fn Doc.delete(mut d: Doc, word: bool) {
+    let r = d.sel() ?? (d.cur, if word { d.word_right(d.cur) } else { d.right_of(d.cur) })
+    let _ = d.edit(r.0, r.1, "", false)
+}
+/// Líneas que toca la selección.
+pub fn Doc.sel_lines(d: Doc) -> (u64, u64) {
+    let (a, b) = d.span()
+    (a.l, if b.c == 0 && b.l > a.l { b.l - 1 } else { b.l })
+}
+priv fn Doc.join_lines(d: Doc, a: u64, b: u64) -> str { d.slice(Pos { l: a, c: 0 }, Pos { l: b, c: d.lines[b].len() }) }
+/// Cambia las líneas `a..=b` completas y deja seleccionadas las mismas.
+priv fn Doc.put_lines(mut d: Doc, a: u64, b: u64, fresh: Vec<str>) {
+    let had = d.has_sel()
+    let cur = d.cur
+    let old_len = d.lines[cur.l].len()
+    let e = d.edit(Pos { l: a, c: 0 }, Pos { l: b, c: d.lines[b].len() }, std.text.join(fresh, "\n"), false)
+    if had {
+        d.anchor = .Some(Pos { l: a, c: 0 })
+        d.cur = e
+    } else {
+        d.cur = d.clamp(Pos { l: cur.l, c: sub(cur.c + d.lines[cur.l].len(), old_len) })
+    }
+}
+pub fn Doc.indent_lines(mut d: Doc, out: bool) {
+    let (a, b) = d.sel_lines()
+    let fresh: Vec<str> = []
+    for i in a..b + 1 {
+        let l = d.lines[i]
+        if !out {
+            fresh.push(if l.is_empty() { "" } else { "${d.indent}$l" })
+        } else if l.starts_with("\t") {
+            fresh.push(tail(l, 1))
+        } else {
+            fresh.push(tail(l, umin(spaces(l), d.indent.len())))
+        }
+    }
+    d.put_lines(a, b, fresh)
+}
+pub fn Doc.tab(mut d: Doc) {
+    let (a, b) = d.span()
+    if a.l != b.l {
+        d.indent_lines(false)
+    } else if d.indent == "\t" {
+        d.insert("\t")
+    } else {
+        let u = d.indent.len()
+        let col = d.vcol(d.cur)
+        d.insert(std.text.repeat(" ", u - col % u))
+    }
+}
+pub fn Doc.toggle_comment(mut d: Doc, l: Lang) {
+    let open = if l.line.is_empty() { l.open.clone() } else { l.line[0].clone() }
+    let close = if l.line.is_empty() { l.close.clone() } else { "" }
+    if open.is_empty() { return }
+    let (a, b) = d.sel_lines()
+    let on = true
+    let used = false
+    let col: u64 = 10_000
+    for i in a..b + 1 {
+        let n = lead(d.lines[i])
+        if n == d.lines[i].len() { continue }
+        used = true
+        if !at(d.lines[i], n, open) { on = false }
+        col = umin(col, n)
+    }
+    if !used { return }
+    let fresh: Vec<str> = []
+    for i in a..b + 1 {
+        let s = d.lines[i]
+        let n = lead(s)
+        if n == s.len() {
+            fresh.push(s.clone())
+        } else if on {
+            let k = n + open.len()
+            if at(s, k, " ") { k += 1 }
+            let r = tail(s, k)
+            if !close.is_empty() && r.trim_end_view().ends_with(close) {
+                r = r.trim_end()
+                r = r[0..r.len() - close.len()].clone()
+                if r.ends_with(" ") { r = r[0..r.len() - 1].clone() }
+            }
+            fresh.push("${s[0..n]}$r")
+        } else {
+            let end = if close.is_empty() { "" } else { " $close" }
+            fresh.push("${s[0..col]}$open ${s[col..s.len()]}$end")
+        }
+    }
+    d.put_lines(a, b, fresh)
+}
+pub fn Doc.move_lines(mut d: Doc, down: bool) {
+    let (a, b) = d.sel_lines()
+    if (down && b + 1 >= d.lines.len()) || (!down && a == 0) { return }
+    let cur = d.cur
+    let anchor = d.anchor
+    let x = if down { a } else { a - 1 }
+    let y = if down { b + 1 } else { b }
+    let t = if down { "${d.lines[y]}\n${d.join_lines(a, b)}" } else { "${d.join_lines(a, b)}\n${d.lines[x]}" }
+    let _ = d.edit(Pos { l: x, c: 0 }, Pos { l: y, c: d.lines[y].len() }, t, false)
+    d.cur = d.clamp(Pos { l: if down { cur.l + 1 } else { cur.l - 1 }, c: cur.c })
+    if anchor is .Some(p) {
+        if down || p.l > 0 { d.anchor = .Some(d.clamp(Pos { l: if down { p.l + 1 } else { p.l - 1 }, c: p.c })) }
+    }
+}
+pub fn Doc.dup_lines(mut d: Doc) {
+    let (a, b) = d.sel_lines()
+    let cur = d.cur
+    let e = Pos { l: b, c: d.lines[b].len() }
+    let _ = d.edit(e, e, "\n${d.join_lines(a, b)}", false)
+    d.cur = Pos { l: cur.l + b - a + 1, c: cur.c }
+}
+pub fn Doc.delete_lines(mut d: Doc) {
+    let (a, b) = d.sel_lines()
+    let c = d.cur.c
+    let s = Pos { l: a, c: 0 }
+    let e = d.end()
+    if b + 1 < d.lines.len() { e = Pos { l: b + 1, c: 0 } } else if a > 0 { s = Pos { l: a - 1, c: d.lines[a - 1].len() } }
+    let _ = d.edit(s, e, "", false)
+    d.cur = d.clamp(Pos { l: a, c })
+}
+
+// ---- movimiento ----
+pub fn Doc.left_of(d: Doc, p: Pos) -> Pos {
+    if p.c > 0 { return Pos { l: p.l, c: back(d.lines[p.l], p.c) } }
+    if p.l > 0 { Pos { l: p.l - 1, c: d.lines[p.l - 1].len() } } else { p }
+}
+pub fn Doc.right_of(d: Doc, p: Pos) -> Pos {
+    if p.c < d.lines[p.l].len() { return Pos { l: p.l, c: p.c + clen(d.lines[p.l], p.c) } }
+    if p.l + 1 < d.lines.len() { Pos { l: p.l + 1, c: 0 } } else { p }
+}
+pub fn Doc.word_left(d: Doc, p: Pos) -> Pos {
+    if p.c == 0 { return d.left_of(p) }
+    let s = d.lines[p.l]
+    let c = p.c
+    while c > 0 && is_space(before(s, c)) { c = back(s, c) }
+    let w = is_word(before(s, c))
+    while c > 0 && is_word(before(s, c)) == w && !is_space(before(s, c)) { c = back(s, c) }
+    Pos { l: p.l, c }
+}
+pub fn Doc.word_right(d: Doc, p: Pos) -> Pos {
+    let s = d.lines[p.l]
+    if p.c >= s.len() { return d.right_of(p) }
+    let c = p.c
+    while c < s.len() && is_space(ch(s, c)) { c += clen(s, c) }
+    let w = is_word(ch(s, c))
+    while c < s.len() && is_word(ch(s, c)) == w && !is_space(ch(s, c)) { c += clen(s, c) }
+    Pos { l: p.l, c }
+}
+pub fn Doc.go(mut d: Doc, p: Pos, select: bool) {
+    if !select { d.anchor = .None } else if d.anchor.is_none() { d.anchor = .Some(d.cur) }
+    d.cur = d.clamp(p)
+    d.want = .None
+    d.follow = true
+}
+pub fn Doc.vertical(mut d: Doc, by: i64, select: bool) {
+    let want = d.want ?? d.vcol(d.cur)
+    let l = d.cur.l.to_i64() + by
+    let p = if l < 0 { Pos {} } else if l >= d.lines.len().to_i64() { d.end() } else { d.at_vcol(l.to_u64(), want) }
+    d.go(p, select)
+    d.want = .Some(want)
+}
+pub fn Doc.home(mut d: Doc, select: bool) {
+    let n = lead(d.lines[d.cur.l])
+    d.go(Pos { l: d.cur.l, c: if d.cur.c == n { 0 } else { n } }, select)
+}
+pub fn Doc.select_word(mut d: Doc, p: Pos) {
+    let a = p.c
+    let b = p.c
+    let s = d.lines[p.l].clone()
+    while a > 0 && is_word(before(s, a)) { a = back(s, a) }
+    while b < s.len() && is_word(ch(s, b)) { b += clen(s, b) }
+    d.anchor = .Some(Pos { l: p.l, c: a })
+    d.cur = Pos { l: p.l, c: b }
+}
+pub fn adv(c: u32, v: u64) -> u64 { if c == 9 { TAB - v % TAB } else if is_ctl(c) { 1 } else { cw(c) } }
+/// Columna en pantalla de una posición, contando tabuladores y anchos.
+pub fn Doc.vcol(d: Doc, p: Pos) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    let s = d.lines[p.l]
+    while i < p.c {
+        v += adv(ch(s, i), v)
+        i += clen(s, i)
+    }
+    v
+}
+pub fn Doc.at_vcol(d: Doc, l: u64, want: u64) -> Pos {
+    let v: u64 = 0
+    let i: u64 = 0
+    let s = d.lines[l]
+    while i < s.len() {
+        let w = adv(ch(s, i), v)
+        if v + w > want { break }
+        v += w
+        i += clen(s, i)
+    }
+    Pos { l, c: i }
+}
+/// Estado del coloreado al empezar la línea `l`.
+pub fn Doc.state_at(mut d: Doc, mut h: Hl, l: u64) -> u32 {
+    if d.states.is_empty() { d.states.push(0) }
+    let sp: Vec<Span> = []
+    while d.states.len() <= l {
+        let i = d.states.len() - 1
+        sp.clear()
+        let st = d.states[i]
+        d.states.push(h.line(d.lang, d.lines[i], st, mut sp))
+    }
+    d.states[l]
+}
+pub fn Doc.find(d: Doc, q: str, from: Pos, up: bool) -> Option<(Pos, Pos)> {
+    if q.is_empty() { return .None }
+    let n = d.lines.len()
+    for i in 0..n + 1 {
+        let l = if up { (from.l + n * 2 - i) % n } else { (from.l + i) % n }
+        let ms = matches(d.lines[l], q)
+        for j in 0..ms.len() {
+            let m = ms[if up { ms.len() - 1 - j } else { j }]
+            if i > 0 || (up && m.0 < from.c) || (!up && m.0 >= from.c) { return .Some((Pos { l, c: m.0 }, Pos { l, c: m.1 })) }
+        }
+    }
+    .None
+}
+pub fn Doc.replace_all(mut d: Doc, q: str, to: str) -> u64 {
+    let n: u64 = 0
+    let out: Vec<str> = Vec.with_capacity(d.lines.len())
+    for l in d.lines {
+        let ms = matches(l, q)
+        if ms.is_empty() {
+            out.push(l.clone())
+            continue
+        }
+        let s = ""
+        let last: u64 = 0
+        for m in ms {
+            s.push(l[last..m.0])
+            s.push(to)
+            last = m.1
+            n += 1
+        }
+        s.push(l[last..l.len()])
+        out.push(s)
+    }
+    if n > 0 {
+        let cur = d.cur
+        let _ = d.edit(Pos {}, d.end(), std.text.join(out, "\n"), false)
+        d.cur = d.clamp(cur)
+    }
+    n
+}
+priv fn pair_of(c: u32) -> u32 { match c { 40 => 41, 41 => 40, 91 => 93, 93 => 91, 123 => 125, 125 => 123, _ => 0 } }
+/// Paréntesis o llave que hace pareja con la que está junto al cursor.
+pub fn Doc.bracket(d: Doc) -> Option<(Pos, Pos)> {
+    let p = d.cur
+    if pair_of(ch(d.lines[p.l], p.c)) == 0 {
+        if pair_of(before(d.lines[p.l], p.c)) == 0 { return .None }
+        p.c -= 1
+    }
+    let c = ch(d.lines[p.l], p.c)
+    let other = pair_of(c)
+    let fwd = c == 40 || c == 91 || c == 123
+    let depth: i64 = 0
+    let l = p.l
+    for _ in 0u64..2000 {
+        let s = d.lines[l]
+        if s.len() > 20_000 { return .None }
+        // Los paréntesis son de un byte y ningún carácter largo los contiene.
+        let n = s.len()
+        let i = if l != p.l { if fwd { 0 } else { n } } else if fwd { p.c } else { p.c + 1 }
+        while if fwd { i < n } else { i > 0 } {
+            let j = if fwd { i } else { i - 1 }
+            let b = s.byte(j).to_u32()
+            if b == c { depth += 1 } else if b == other {
+                depth -= 1
+                if depth == 0 { return .Some((p, Pos { l, c: j })) }
+            }
+            i = if fwd { i + 1 } else { j }
+        }
+        if fwd {
+            l += 1
+            if l >= d.lines.len() { return .None }
+        } else {
+            if l == 0 { return .None }
+            l -= 1
+        }
+    }
+    .None
+}
+
+priv fn doc_of(s: str) -> Doc { Doc.new(Hl.new(), "", s) }
+priv fn typed(mut d: Doc, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        d.type_char(ch(s, i))
+        i += clen(s, i)
+    }
+}
+test "deshacer y rehacer vuelven al mismo texto" {
+    let x = doc_of("uno\ndos\ntres")
+    x.go(Pos { l: 1, c: 3 }, false)
+    x.newline()
+    typed(mut x, "ñandú (hola")
+    x.indent_lines(false)
+    x.dup_lines()
+    x.move_lines(false)
+    x.toggle_comment(Hl.new().langs[1])
+    x.go(Pos { l: 0, c: 1 }, false)
+    x.go(Pos { l: 3, c: 0 }, true)
+    x.delete_lines()
+    let after = x.text()
+    let n: u64 = 0
+    while x.undo() { n += 1 }
+    assert x.text() == "uno\ndos\ntres"
+    assert n > 4 && !x.dirty()
+    while x.redo() {}
+    assert x.text() == after
+}
+test "parejas y sangria" {
+    let x = doc_of("")
+    typed(mut x, "f({")
+    assert x.text() == "f({})"
+    x.newline()
+    assert x.text() == "f({\n    \n})"
+    typed(mut x, "a")
+    x.backspace(false)
+    x.backspace(false)
+    assert x.lines[1] == ""
+    x.go(Pos { l: 2, c: 0 }, false)
+    let b = x.bracket() ?? (Pos {}, Pos {})
+    assert b.1 == Pos { l: 0, c: 2 }
+}
+test "buscar y reemplazar en grupo, crlf y pegado largo" {
+    let x = doc_of("Hola hola\r\nHOLA")
+    assert x.crlf && x.lines.len() == 2
+    x.group()
+    assert x.replace_all("hola", "x") == 3
+    x.ungroup()
+    assert x.text() == "x x\nx"
+    assert x.undo() && x.text() == "Hola hola\nHOLA"
+    x.go(Pos { l: 0, c: 4 }, false)
+    x.insert("1\n2\n3\n4\n5\n6\n7\n8")
+    assert x.lines.len() == 9 && x.lines[7] == "8 hola" && x.lines[8] == "HOLA"
+    assert x.undo() && x.text() == "Hola hola\nHOLA"
+    let b = x.bytes().to_str() ?? ""
+    assert b == "Hola hola\r\nHOLA"
+    assert x.find("hola", Pos { l: 1, c: 1 }, false) is .Some(_)
+}

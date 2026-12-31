@@ -1,0 +1,10 @@
+/// tx en Blood: el mismo editor de la versión en Rust.
+Package {
+    name: "txb"
+    version: "0.2.0"
+    src: "src"
+    entry: "txb.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "vt", source: .Blood }, Dep { name: "zip", source: .Blood }, Dep { name: "regex", source: .Blood }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "pty", source: .Blood, allow_ffi: true }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    grants: []
+}

@@ -1,0 +1,555 @@
+/// Dibujo de la interfaz. Cada zona que se puede tocar queda en `hits`.
+namespace txb
+
+pub struct Layout { side: Rect, tabs: Rect, editor: Rect, term: Rect, status: Rect }
+
+pub fn App.layout(a: App) -> Layout {
+    let w = a.grid.w
+    let h = a.grid.h
+    let body = sub(h, 1)
+    let over = a.narrow()
+    let sw = if !a.side { 0 } else if over { umin(sub(w, 5), 36) } else { umin(a.side_w, w * 2 / 3) }
+    let x = if over { 0 } else { sw }
+    let th: u64 = 0
+    if a.term_open {
+        let auto = if a.focus == .Term && over { body / 2 } else { body / 3 }
+        th = clampu(if a.term_h > 0 { a.term_h } else { auto }, 3, umax(sub(body, 5), 3))
+    }
+    Layout { side: rc(0, 0, sw, body), tabs: rc(x, 0, w - x, 1), editor: rc(x, 1, w - x, sub(body, 1 + th)), term: rc(x, sub(body, th), w - x, th), status: rc(0, body, w, 1) }
+}
+priv fn App.gutter(a: App) -> u64 {
+    let n = if a.has_doc() { a.docs[a.tab].lines.len() } else { 0 }
+    umax("$n".len(), 3) + (if a.narrow() { 1 } else { 3 })
+}
+priv fn App.find_rows(a: App) -> u64 { if !a.find.on { 0 } else if a.find.replacing { 2 } else { 1 } }
+pub fn App.text_rect(a: App) -> Rect {
+    let e = a.layout().editor
+    let g = a.gutter()
+    let f = a.find_rows()
+    rc(e.x + g, e.y + f, sub(e.w, g + 1), sub(e.h, f))
+}
+priv fn App.icon(a: App, i: Icon) -> str { if a.nerd { "${chr(i.glyph)} " } else { i.badge.clone() } }
+priv fn App.tint(a: App, i: Icon) -> u32 { if a.theme.light { mix(i.color, 0, 0.3) } else { i.color } }
+priv fn App.hot(mut a: App, r: Rect, h: Hit) { a.hits.push(Area { r, h: h.clone() }) }
+
+pub fn App.draw(mut a: App) {
+    a.hits.clear()
+    a.cursor = .None
+    let t = a.theme.clone()
+    let g = std.mem.take(mut a.grid)
+    // El tamaño vive en la cuadrícula, y `layout` lo consulta mientras se dibuja.
+    a.grid.w = g.w
+    a.grid.h = g.h
+    g.fill(rc(0, 0, g.w, g.h), t.fg, t.bg)
+    if g.w < 24 || g.h < 8 {
+        let _ = g.put(0, 0, g.w, "Ventana muy pequeña", t.fg, t.bg, 0)
+    } else {
+        let l = a.layout()
+        a.draw_tabs(mut g, l.tabs, t)
+        if a.has_doc() { a.draw_editor(mut g, l.editor, t) } else { a.draw_welcome(mut g, l.editor, t) }
+        if a.term_open { a.draw_term(mut g, l.term, t) }
+        if a.side { a.draw_tree(mut g, l.side, t) }
+        a.draw_status(mut g, l.status, t)
+        a.draw_comp(mut g, t)
+        a.draw_overlay(mut g, t)
+    }
+    a.grid = g
+}
+
+priv fn App.draw_tabs(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    g.fill(r, t.dim, t.panel)
+    let x = r.x
+    let max = r.x + r.w
+    if a.narrow() {
+        let _ = g.put(x, r.y, max, " ≡ ", t.accent, t.panel, BOLD)
+        a.hot(rc(x, r.y, 3, 1), .Cmd("tree"))
+        x += 3
+    }
+    let names: Vec<str> = []
+    let wide: Vec<u64> = []
+    for d in a.docs {
+        let n = clip(d.name(), 24)
+        wide.push(sw(n) + sw(a.icon(file_icon(d.name()))) + 6)
+        names.push(n)
+    }
+    // Si no caben todas, se arranca desde la primera que deja ver la activa.
+    let first: u64 = 0
+    while first < a.tab {
+        let sum: u64 = 0
+        for i in first..umin(a.tab + 1, wide.len()) { sum += wide[i] }
+        if sum <= max - x { break }
+        first += 1
+    }
+    for i in first..names.len() {
+        if x + 4 >= max { break }
+        let on = i == a.tab
+        let dirty = a.docs[i].dirty()
+        let ic = file_icon(a.docs[i].name())
+        let bg = if on { t.bg } else { t.panel }
+        let from = x
+        x = g.put(x, r.y, max, if on { "▎" } else { " " }, t.accent, bg, 0)
+        x = g.put(x, r.y, max, a.icon(ic), a.tint(ic), bg, BOLD)
+        x = g.put(x, r.y, max, " ", t.fg, bg, 0)
+        x = g.put(x, r.y, max, names[i], if on { t.fg } else { t.dim }, bg, if on { BOLD } else { 0 })
+        a.hot(rc(from, r.y, x - from, 1), .Tab(i))
+        let b = x
+        x = g.put(x, r.y, max, if dirty { " ● " } else { " × " }, if dirty { t.modi } else { t.dim }, bg, 0)
+        a.hot(rc(b, r.y, x - b, 1), .CloseTab(i))
+        x = g.put(x, r.y, max, " ", t.dim, t.panel, 0)
+    }
+}
+priv fn App.draw_tree(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    g.fill(r, t.fg, t.panel)
+    a.hot(r, .TreeBg)
+    let on = a.focus == .Tree
+    let name = if a.root == "/" { "/" } else { name_of(a.root) }
+    let max = r.x + r.w - 1
+    let _ = g.put(r.x + 1, r.y, max - 4, clip(name, sub(r.w, 7)), if on { t.accent } else { t.fg }, t.panel, BOLD)
+    let _ = g.put(max - 3, r.y, max, "+", t.accent, t.panel, BOLD)
+    a.hot(rc(max - 4, r.y, 3, 1), .Cmd("new-file"))
+    let help = on && r.h > 14
+    let h = r.h - 1 - (if help { 2 } else { 0 })
+    if on {
+        // Solo sigue a la selección cuando se navega con el teclado.
+        if a.tree_sel < a.tree_top { a.tree_top = a.tree_sel } else if a.tree_sel >= a.tree_top + h { a.tree_top = a.tree_sel + 1 - h }
+    }
+    let active = if a.has_doc() { a.docs[a.tab].path.clone() } else { "" }
+    for row in 0..h {
+        let i = a.tree_top + row
+        if i >= a.tree.len() { break }
+        let path = a.tree[i].path.clone()
+        let label = a.tree[i].name.clone()
+        let dir = a.tree[i].dir
+        let open = a.tree[i].open
+        let y = r.y + 1 + row
+        let cur = path == active
+        let bg = if i == a.tree_sel && on { t.sel } else if cur { t.line } else { t.panel }
+        g.fill(rc(r.x, y, r.w, 1), t.fg, bg)
+        let x = r.x + 1
+        for _ in 0..a.tree[i].depth { x = g.put(x, y, max, "│ ", mix(t.panel, t.dim, 0.45), bg, 0) }
+        let git = if dir { if a.git_dirs.contains_str(path) { G_MOD } else { G_NONE } } else { a.git.get_cloned_str(path) ?? G_NONE }
+        let faded = label is "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".venv" | "venv"
+        let color = match git {
+            G_NEW => t.add,
+            G_MOD => t.modi,
+            G_DEL => t.del,
+            _ => if faded { t.dim } else if cur { t.accent } else { t.fg },
+        }
+        if dir {
+            x = g.put(x, y, max, if open { "▾ " } else { "▸ " }, t.dim, bg, 0)
+            if a.nerd { x = g.put(x, y, max, if open { "\u{f07c}  " } else { "\u{f07b}  " }, if faded { t.dim } else { t.accent }, bg, 0) }
+        } else {
+            let ic = file_icon(label)
+            x = g.put(x, y, max, a.icon(ic), a.tint(ic), bg, BOLD)
+            x = g.put(x, y, max, " ", t.fg, bg, 0)
+        }
+        let _ = g.put(x, y, max - 1, clip(label, sub(max - 1, x)), color, bg, if dir { BOLD } else { 0 })
+        if !dir && git != G_NONE { let _ = g.put(max - 1, y, max, match git { G_NEW => "N", G_MOD => "M", _ => "D" }, color, bg, BOLD) }
+        a.hot(rc(r.x, y, r.w, 1), .Tree(i))
+    }
+    if a.tree.is_empty() { let _ = g.put(r.x + 1, r.y + 2, max, "Carpeta vacía", t.dim, t.panel, 0) }
+    if help {
+        let y = r.y + r.h - 1
+        let x = r.x + 1
+        for k in [("n", "crear", "new-file"), ("r", "renombrar", "rename"), ("d", "borrar", "delete")] {
+            let from = x
+            x = g.put(x, y, max, k.0, t.accent, t.panel, BOLD)
+            x = g.put(x, y, max, " ${k.1}  ", t.dim, t.panel, 0)
+            a.hot(rc(from, y, x - from, 1), .Cmd(k.2.clone()))
+        }
+    }
+    for y in r.y..r.y + r.h {
+        let i = y * g.w + r.x + r.w - 1
+        g.cells[i] = Cell { ch: 0x2595, fg: mix(t.panel, t.dim, 0.35), bg: g.cells[i].bg, at: 0 }
+    }
+    if a.narrow() { a.hot(rc(r.x + r.w, 0, g.w - r.w, r.h), .Cmd("sidebar")) } else { a.hot(rc(r.x + r.w - 1, r.y, 1, r.h), .SideEdge) }
+}
+priv fn App.draw_welcome(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    a.hot(r, .Editor)
+    let w = umin(46, sub(r.w, 2))
+    let x = r.x + (r.w - w) / 2
+    let y = r.y + sub(r.h, 14) / 2
+    let end = r.y + r.h
+    let max = x + w
+    if r.h > 13 {
+        let _ = g.put(x, y, max, "▀█▀ ▀▄▀", t.accent, t.bg, BOLD)
+        let _ = g.put(x, y + 1, max, " █  █ █", t.accent, t.bg, BOLD)
+        let _ = g.put(x + 10, y, max, "Tu editor en la terminal", t.fg, t.bg, BOLD)
+        let _ = g.put(x + 10, y + 1, max, "Hecho en Blood. Todo empieza con F1", t.dim, t.bg, 0)
+        y += 4
+    }
+    let rows = [("Ctrl+P", "Abrir un archivo por su nombre", "files"), ("F1", "Buscar cualquier comando", "commands"), ("Alt+F", "Buscar texto en todo el proyecto", "grep"), ("Ctrl+E", "Ir al explorador de archivos", "tree"), ("Ctrl+J", "Abrir la terminal", "term"), ("Ctrl+Q", "Salir", "quit")]
+    for k in rows {
+        if y >= end { return }
+        let _ = g.put(x, y, max, k.0, t.accent, t.bg, BOLD)
+        let _ = g.put(x + 10, y, max, k.1, t.fg, t.bg, 0)
+        a.hot(rc(x, y, w, 1), .Cmd(k.2.clone()))
+        y += 1
+    }
+    if y + 2 < end {
+        y += 1
+        let c = x
+        for f in ["a.rs", "a.py", "a.js", "a.html", "a.ino", "a.md"] {
+            let i = file_icon(f)
+            c = g.put(c, y, max, a.icon(i), a.tint(i), t.bg, BOLD)
+            c = g.put(c, y, max, " ", t.fg, t.bg, 0)
+        }
+        let _ = g.put(x, y + 1, max, if a.nerd { "¿Ves cuadritos? Pulsa F6" } else { "¿Tienes una Nerd Font? F6 pone logos" }, t.dim, t.bg, 0)
+        a.hot(rc(x, y, w, 2), .Cmd("icons"))
+    }
+}
+/// Mueve la vista hasta que se vea el cursor.
+priv fn Doc.show_cursor(mut d: Doc, w: u64, h: u64) {
+    d.follow = false
+    let m = umin(3, sub(h, 1) / 2)
+    if d.cur.l < d.top + m { d.top = sub(d.cur.l, m) } else if d.cur.l + m >= d.top + h { d.top = sub(d.cur.l + m + 1, h) }
+    let v = d.vcol(d.cur)
+    if v < d.left { d.left = sub(v, 8) } else if v >= d.left + w { d.left = sub(v + 8, w) }
+}
+priv fn App.draw_editor(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    a.hot(r, .Editor)
+    let gw = a.gutter()
+    let tr = a.text_rect()
+    if a.find.on { a.draw_find(mut g, rc(r.x, r.y, r.w, a.find_rows()), t) }
+    let q = if a.find.on { a.find.q.s.clone() } else { "" }
+    let k = a.tab
+    if a.docs[k].follow && tr.h > 0 && tr.w > 0 { a.docs[k].show_cursor(tr.w, tr.h) }
+    let n = a.docs[k].lines.len()
+    a.docs[k].top = umin(a.docs[k].top, n - 1)
+    let top = a.docs[k].top
+    let cur = a.docs[k].cur
+    let sel = a.docs[k].sel()
+    let br = a.docs[k].bracket()
+    let unit = if a.docs[k].indent == "\t" { TAB } else { umax(a.docs[k].indent.len(), 1) }
+    let paint = Paper { t: t.clone(), tr, left: a.docs[k].left, unit, guide: mix(t.bg, t.dim, 0.35) }
+    let spans: Vec<Span> = []
+    for row in 0..tr.h {
+        let l = top + row
+        if l >= n { break }
+        let y = tr.y + row
+        let here = l == cur.l
+        let bg = if here && sel.is_none() { t.line } else { t.bg }
+        g.fill(rc(r.x, y, r.w - 1, 1), t.fg, bg)
+        let num = "${l + 1}"
+        let w = gw - (if gw > 5 { 2 } else { 1 })
+        let _ = g.put(r.x + sub(w, num.len()), y, tr.x, num, if here { t.accent } else { t.dim }, bg, 0)
+        let st = a.docs[k].state_at(mut a.hl, l)
+        spans.clear()
+        let _ = a.hl.line(a.docs[k].lang, a.docs[k].lines[l], st, mut spans)
+        paint.row(mut g, a.docs[k].lines[l], l, y, bg, spans, q, sel, br)
+    }
+    // Barra de desplazamiento.
+    let x = r.x + r.w - 1
+    if n > tr.h && tr.h > 0 {
+        let size = umax(tr.h * tr.h / n, 1)
+        let from = top * (tr.h - size) / umax(n - tr.h, 1)
+        for y in 0..tr.h { g.set(x, tr.y + y, Cell { ch: if y >= from && y < from + size { 0x2590 } else { 32 }, fg: t.dim, bg: t.bg, at: 0 }) }
+        a.hot(rc(x, tr.y, 1, tr.h), .Scroll)
+    }
+    if a.focus == .Editor && a.over.kind == .Closed && !(a.find.on && a.find.active) {
+        let v = a.docs[k].vcol(cur)
+        let left = a.docs[k].left
+        if cur.l >= top && cur.l < top + tr.h && v >= left && v <= left + tr.w { a.cursor = .Some((tr.x + v - left, tr.y + cur.l - top)) }
+    }
+}
+/// Lo que no cambia de una línea a otra al pintar el texto.
+priv struct Paper { t: Theme, tr: Rect, left: u64, unit: u64, guide: u32 }
+priv fn Paper.row(p: Paper, mut g: Grid, s: str, l: u64, y: u64, bg: u32, spans: Vec<Span>, q: str, sel: Option<(Pos, Pos)>, br: Option<(Pos, Pos)>) {
+    let found = if q.is_empty() || s.len() >= 100_000 { [] } else { matches(s, q) }
+    let ind = lead(s)
+    let end = p.left + p.tr.w
+    let v: u64 = 0
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && v < end {
+        let c = ch(s, i)
+        while k < spans.len() && spans[k].b <= i { k += 1 }
+        let tok = if k < spans.len() && spans[k].a <= i { spans[k].t } else { T_TEXT }
+        let w = adv(c, v)
+        let at = Pos { l, c: i }
+        let b = bg
+        for m in found { if m.0 <= i && i < m.1 { b = p.t.find } }
+        if sel is .Some(r) { if le(r.0, at) && lt(at, r.1) { b = p.t.sel } }
+        let st: u8 = if tok == T_COM { ITALIC } else if tok == T_KW || tok == T_HEAD { BOLD } else { 0 }
+        if br is .Some(r) { if r.0 == at || r.1 == at { st = st | UNDER | BOLD } }
+        // Un carácter ancho partido por el borde izquierdo no se dibuja.
+        if !(v < p.left && v + w > p.left && c != 9) {
+            for j in 0..w {
+                let x = v + j
+                if x < p.left || x >= end { continue }
+                let blank = c == 9 || c == 32
+                let cell = if blank && i < ind && x > 0 && x % p.unit == 0 {
+                    Cell { ch: 0x2502, fg: p.guide, bg: b, at: st }
+                } else if blank {
+                    Cell { ch: 32, fg: p.t.fg, bg: b, at: st }
+                } else if is_ctl(c) {
+                    Cell { ch: 0xb7, fg: p.t.del, bg: b, at: st }
+                } else {
+                    Cell { ch: if j == 0 { c } else { 0 }, fg: p.t.tok[tok.to_u64()], bg: b, at: st }
+                }
+                g.set(p.tr.x + x - p.left, y, cell)
+            }
+        }
+        v += w
+        i += clen(s, i)
+    }
+    // El salto de línea seleccionado se ve como una celda más.
+    if sel is .Some(r) {
+        let at = Pos { l, c: s.len() }
+        if le(r.0, at) && lt(at, r.1) && v >= p.left && v < end { g.set(p.tr.x + v - p.left, y, Cell { ch: 32, fg: p.t.fg, bg: p.t.sel, at: 0 }) }
+    }
+}
+/// Dibuja un campo de texto. Devuelve dónde va el cursor.
+priv fn draw_input(mut g: Grid, x: u64, y: u64, max: u64, i: Input, t: Theme, bg: u32, focus: bool) -> (u64, u64) {
+    let w = sub(max, x + 1)
+    let c = sw(i.s[0..i.c].clone())
+    let skip = sub(c, w)
+    let n: u64 = 0
+    let j: u64 = 0
+    while j < i.s.len() && n < skip {
+        n += cw(ch(i.s, j))
+        j += clen(i.s, j)
+    }
+    let _ = g.put(x, y, max, tail(i.s, j), t.fg, if focus && i.fresh { t.sel } else { bg }, 0)
+    (x + c - umin(n, c), y)
+}
+priv fn App.draw_find(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    let bg = mix(t.panel, t.fg, 0.05)
+    g.fill(r, t.fg, bg)
+    a.hot(r, .Cmd(if a.find.replacing { "replace" } else { "find" }))
+    let info = "Enter siguiente"
+    let bad = false
+    // Contar en archivos enormes en cada cuadro costaría más que la búsqueda.
+    if a.docs[a.tab].lines.len() > 50_000 {
+        info = ""
+    } else if !a.find.q.s.is_empty() {
+        let at = a.docs[a.tab].span().0
+        let n: u64 = 0
+        let k: u64 = 0
+        for l in 0..a.docs[a.tab].lines.len() {
+            for m in matches(a.docs[a.tab].lines[l], a.find.q.s) {
+                n += 1
+                if le(Pos { l, c: m.0 }, at) { k = n }
+            }
+        }
+        bad = n == 0
+        info = if bad { "sin resultados" } else { "${umax(k, 1)} de $n" }
+    }
+    let max = r.x + r.w - 1
+    let ix = sub(max, sw(info))
+    let _ = g.put(ix, r.y, max, info, if bad { t.del } else { t.dim }, bg, 0)
+    let on = a.find.active && a.focus == .Editor && a.over.kind == .Closed
+    let x = g.put(r.x + 1, r.y, max, "Buscar  ", t.accent, bg, BOLD)
+    let c = draw_input(mut g, x, r.y, sub(ix, 1), a.find.q, t, bg, on && !a.find.in_to)
+    if on && !a.find.in_to { a.cursor = .Some(c) }
+    if a.find.replacing {
+        let tip = if r.w > 60 { "Tab cambia de campo, Alt+Enter todos" } else { "Alt+Enter todos" }
+        let ix = sub(max, sw(tip))
+        let _ = g.put(ix, r.y + 1, max, tip, t.dim, bg, 0)
+        let x = g.put(r.x + 1, r.y + 1, max, "Cambiar ", t.accent, bg, BOLD)
+        let c = draw_input(mut g, x, r.y + 1, sub(ix, 1), a.find.to, t, bg, on && a.find.in_to)
+        if on && a.find.in_to { a.cursor = .Some(c) }
+    }
+}
+priv fn App.draw_term(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    g.fill(r, t.fg, t.panel)
+    let on = a.focus == .Term
+    let max = r.x + r.w
+    for x in r.x..max { g.set(x, r.y, Cell { ch: 0x2500, fg: if on { t.accent } else { mix(t.bg, t.dim, 0.5) }, bg: t.panel, at: 0 }) }
+    a.hot(rc(r.x, r.y, r.w, 1), .TermEdge)
+    let x = r.x + 2
+    for i in 0..a.terms.len() {
+        let cur = i == a.term_tab
+        let from = x
+        x = g.put(x, r.y, max, " terminal ${a.terms[i].id} ", if cur { t.fg } else { t.dim }, t.panel, if cur { BOLD } else { 0 })
+        a.hot(rc(from, r.y, x - from, 1), .TermTab(i))
+        x += 1
+    }
+    let from = x
+    x = g.put(x, r.y, max, " + ", t.accent, t.panel, BOLD)
+    a.hot(rc(from, r.y, x - from, 1), .Cmd("term-new"))
+    if on && x + 20 < max { let _ = g.put(max - 17, r.y, max, " Ctrl+J oculta ", t.dim, t.panel, 0) }
+    let b = rc(r.x + 1, r.y + 1, r.w - 1, r.h - 1)
+    a.hot(rc(r.x, r.y + 1, r.w, r.h - 1), .Term)
+    for i in 0..a.terms.len() { a.terms[i].resize(b.w, b.h) }
+    if a.term_tab < a.terms.len() {
+        let c = a.terms[a.term_tab].draw(mut g, b, t)
+        if on && a.over.kind == .Closed { a.cursor = c }
+    }
+}
+priv struct Bit { s: str, c: u32, cmd: str }
+priv fn App.draw_status(mut a: App, mut g: Grid, r: Rect, t: Theme) {
+    let bg = mix(t.panel, t.fg, 0.07)
+    g.fill(r, t.fg, bg)
+    let max = r.x + r.w
+    let right: Vec<Bit> = []
+    let path = ""
+    if a.has_doc() {
+        let k = a.tab
+        path = a.docs[k].path.clone()
+        let cur = a.docs[k].cur
+        if a.docs[k].has_sel() { right.push(Bit { s: "${chars(a.docs[k].sel_text())} selec.", c: t.accent, cmd: "" }) }
+        right.push(Bit { s: "${cur.l + 1}:${chars(a.docs[k].lines[cur.l][0..cur.c].clone()) + 1}", c: t.fg, cmd: "line" })
+        if !a.narrow() {
+            right.push(Bit { s: if a.docs[k].indent == "\t" { "Tab" } else { "${a.docs[k].indent.len()} espacios" }, c: t.dim, cmd: "" })
+            if a.docs[k].crlf { right.push(Bit { s: "CRLF", c: t.dim, cmd: "" }) }
+        }
+        right.push(Bit { s: a.hl.langs[a.docs[k].lang].name.clone(), c: t.fg, cmd: "" })
+    }
+    if !a.boot.is_empty() && !a.narrow() { right.push(Bit { s: "listo en ${a.boot} ms", c: t.accent, cmd: "" }) }
+    let rw: u64 = 0
+    for b in right { rw += sw(b.s) + 2 }
+    let lm = sub(max, rw + 1)
+    let x = g.put(r.x, r.y, lm, " F1 ", t.on_accent, t.accent, BOLD) + 1
+    a.hot(rc(r.x, r.y, 4, 1), .Cmd("commands"))
+    if !a.toast.is_empty() {
+        // Un mensaje largo ocupa toda la barra.
+        let full = sw(a.toast) > sub(lm, x)
+        let m = if full { max } else { lm }
+        let _ = g.put(x, r.y, m, clip(a.toast, sub(m, x)), if a.toast_bad { t.del } else { t.add }, bg, BOLD)
+        if full { return }
+    } else {
+        if !a.branch.is_empty() { x = g.put(x, r.y, lm, clip("${if a.nerd { "\u{f126}" } else { "⎇" }} ${a.branch}", 24), t.modi, bg, 0) + 2 }
+        if !path.is_empty() { let _ = g.put(x, r.y, lm, clip(a.rel(path), sub(lm, x)), t.dim, bg, 0) }
+    }
+    x = sub(max, rw)
+    for b in right {
+        let from = x
+        x = g.put(x, r.y, max, b.s, b.c, bg, 0) + 2
+        if !b.cmd.is_empty() { a.hot(rc(from, r.y, x - from, 1), .Cmd(b.cmd.clone())) }
+    }
+}
+priv fn App.draw_comp(mut a: App, mut g: Grid, t: Theme) {
+    if !a.comp.on || !a.has_doc() { return }
+    let .Some(c) = a.cursor else { return }
+    let bg = mix(t.panel, t.fg, 0.1)
+    let lw: u64 = 0
+    for i in a.comp.items { lw = umax(lw, sw(i.word)) }
+    lw = umin(lw, 28)
+    let w = umin(lw + 17, g.w)
+    let h = a.comp.items.len()
+    let x = umin(sub(c.0, sub(a.docs[a.tab].cur.c, a.comp.from.c) + 1), g.w - w)
+    let y = if c.1 + 1 + h < g.h { c.1 + 1 } else { sub(c.1, h) }
+    for i in 0..h {
+        let on = i == a.comp.sel
+        let b = if on { t.sel } else { bg }
+        g.fill(rc(x, y + i, w, 1), t.fg, b)
+        let _ = g.put(x + 1, y + i, x + 1 + lw, clip(a.comp.items[i].word, lw), t.fg, b, if on { BOLD } else { 0 })
+        let _ = g.put(x + lw + 2, y + i, x + w, a.comp.items[i].kind, t.dim, b, ITALIC)
+        a.hot(rc(x, y + i, w, 1), .Comp(i))
+    }
+}
+priv fn App.panel(mut a: App, mut g: Grid, r: Rect, bg: u32, t: Theme) {
+    g.fill(r, t.fg, bg)
+    for x in r.x..r.x + r.w { g.set(x, r.y, Cell { ch: 0x2594, fg: mix(bg, t.accent, 0.5), bg, at: 0 }) }
+    a.hot(r, .Overlay)
+}
+priv fn App.draw_overlay(mut a: App, mut g: Grid, t: Theme) {
+    if a.over.kind == .Closed { return }
+    a.cursor = .None
+    a.hot(rc(0, 0, g.w, g.h), .Outside)
+    if a.over.kind != .Pal || a.over.mode != .Themes {
+        // El fondo se atenúa, salvo al probar temas.
+        for i in 0..g.cells.len() {
+            let c = g.cells[i]
+            g.cells[i] = Cell { ch: c.ch, fg: mix(c.fg, t.panel, 0.55), bg: mix(c.bg, t.panel, 0.55), at: c.at }
+        }
+    }
+    let bg = mix(t.panel, t.fg, 0.08)
+    let w = umin(sub(g.w, 4), 76)
+    let x = (g.w - w) / 2
+    let max = x + w - 2
+    if a.over.kind == .Pal {
+        a.draw_palette(mut g, x, w, bg, t)
+        return
+    }
+    if a.over.kind == .Prompt {
+        a.panel(mut g, rc(x, 2, w, 5), bg, t)
+        let _ = g.put(x + 2, 3, max, a.over.title, t.accent, bg, BOLD)
+        a.cursor = .Some(draw_input(mut g, x + 2, 4, max, a.over.input, t, bg, true))
+        let _ = g.put(x + 2, 5, max, clip(a.over.text, max - x - 2), t.dim, bg, 0)
+        return
+    }
+    let lines = wrap(a.over.text, w - 4)
+    let n = a.over.opts.len()
+    a.panel(mut g, rc(x, 2, w, lines.len() + n + 4), bg, t)
+    let _ = g.put(x + 2, 3, max, a.over.title, t.accent, bg, BOLD)
+    for i in 0..lines.len() { let _ = g.put(x + 2, 4 + i, max, lines[i], t.fg, bg, 0) }
+    for i in 0..n {
+        let y = 5 + lines.len() + i
+        let on = i == a.over.sel
+        let b = if on { t.sel } else { bg }
+        g.fill(rc(x + 1, y, w - 2, 1), t.fg, b)
+        let _ = g.put(x + 2, y, max, "${if on { "❯" } else { " " }} ${a.over.opts[i].label}", t.fg, b, if on { BOLD } else { 0 })
+        a.hot(rc(x, y, w, 1), .Opt(i))
+    }
+}
+priv fn App.draw_palette(mut a: App, mut g: Grid, x: u64, w: u64, bg: u32, t: Theme) {
+    let max = x + w - 2
+    let n = a.over.items.len()
+    let rows = clampu(n, 1, umin(sub(g.h, 6), 14))
+    a.panel(mut g, rc(x, 1, w, rows + 4), bg, t)
+    let _ = g.put(x + 2, 2, max, "❯ ", t.accent, bg, BOLD)
+    if a.over.input.s.is_empty() {
+        let hint = match a.over.mode {
+            .Themes => "Escribe para filtrar los temas",
+            .Store => "Buscar en Open VSX: dracula, elixir, snippets…",
+            .Exts => "Enter quita la seleccionada",
+            .Any => "Archivo, o > comando, # texto, @ función, : línea",
+        }
+        let _ = g.put(x + 4, 2, max, hint, t.dim, bg, 0)
+    }
+    a.cursor = .Some(draw_input(mut g, x + 4, 2, max, a.over.input, t, bg, true))
+    let sel = a.over.sel
+    if sel < a.over.top { a.over.top = sel } else if sel >= a.over.top + rows { a.over.top = sel + 1 - rows }
+    let top = a.over.top
+    for row in 0..rows {
+        let k = top + row
+        if k >= n { break }
+        let y = 4 + row
+        let b = if k == sel { t.sel } else { bg }
+        g.fill(rc(x + 1, y, w - 2, 1), t.fg, b)
+        let c = x + 2
+        if a.over.items[k].icon is .Some(i) { c = g.put(c, y, max, a.icon(i), a.tint(i), b, BOLD) + 1 }
+        // El detalle tiene asegurada la mitad; el nombre se recorta si hace falta.
+        let free = sub(max - c, sw(a.over.items[k].label) + 2)
+        let dw = umin(sw(a.over.items[k].detail), umax(free, (max - c) / 2))
+        let lw = sub(max - c, if dw > 0 { dw + 2 } else { 0 })
+        let label = clip(a.over.items[k].label, lw)
+        let i: u64 = 0
+        let nth: u64 = 0
+        let h: u64 = 0
+        while i < label.len() {
+            let e = i + clen(label, i)
+            while h < a.over.items[k].hits.len() && a.over.items[k].hits[h] < nth { h += 1 }
+            let hit = h < a.over.items[k].hits.len() && a.over.items[k].hits[h] == nth
+            c = g.put(c, y, max, label[i..e].clone(), if hit { t.accent } else { t.fg }, b, if hit { BOLD } else { 0 })
+            i = e
+            nth += 1
+        }
+        let _ = g.put(max - dw, y, max, clip(a.over.items[k].detail, dw), t.dim, b, 0)
+        a.hot(rc(x, y, w, 1), .Item(k))
+    }
+    if a.over.busy { let _ = g.put(max - 9, 2, max, "buscando…", t.dim, bg, ITALIC) }
+}
+priv fn wrap(s: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = ""
+    for p in std.text.split(s, " ") {
+        if !l.is_empty() && sw(l) + 1 + sw(p) > w {
+            out.push(l)
+            l = p.clone()
+        } else {
+            if !l.is_empty() { l.push(" ") }
+            l.push(p)
+        }
+    }
+    out.push(l)
+    out
+}
+/// Atajos para la ayuda de la línea de comandos.
+pub fn keys_help() -> str {
+    let s = ""
+    for c in commands() { if !c.keys.is_empty() { s.push("  ${c.keys}${std.text.repeat(" ", sub(12, sw(c.keys)))}${c.title}\n") } }
+    s
+}

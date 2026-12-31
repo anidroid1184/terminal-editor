@@ -1,0 +1,450 @@
+/// Extensiones. Usan el mismo `package.json` de VS Code, así que sirven los
+/// temas, lenguajes y snippets de allá. Las hechas en Rhai solo corren en la
+/// versión en Rust: aquí los comandos incluidos están escritos en Blood.
+namespace txb
+
+pub const M_SHIFT: u8 = 1
+pub const M_CTRL: u8 = 2
+pub const M_ALT: u8 = 4
+
+// Las teclas que no son letras van después del último carácter posible.
+pub const K_ENTER: u32 = 0x200000
+pub const K_TAB: u32 = 0x200001
+pub const K_ESC: u32 = 0x200002
+pub const K_BACK: u32 = 0x200003
+pub const K_DEL: u32 = 0x200004
+pub const K_UP: u32 = 0x200005
+pub const K_DOWN: u32 = 0x200006
+pub const K_LEFT: u32 = 0x200007
+pub const K_RIGHT: u32 = 0x200008
+pub const K_HOME: u32 = 0x200009
+pub const K_END: u32 = 0x20000a
+pub const K_PGUP: u32 = 0x20000b
+pub const K_PGDN: u32 = 0x20000c
+/// F1 es `K_F + 1`.
+pub const K_F: u32 = 0x200100
+
+@derive(Copy, Eq, Show)
+pub struct Key { k: u32, m: u8 = 0 }
+
+pub fn is_char(k: u32) -> bool { k < K_ENTER }
+/// Las terminales no se ponen de acuerdo en mayúsculas ni en AltGr.
+pub fn key_of(k: u32, m: u8) -> Key {
+    if !is_char(k) { return Key { k, m } }
+    let mods = m & (M_CTRL | M_ALT)
+    if mods == 0 { return Key { k, m: 0 } }
+    let plain = k < 128 && (is_alpha(k) || is_digit(k))
+    if mods == (M_CTRL | M_ALT) && !plain { return Key { k, m: 0 } }
+    if k < 128 && is_upper(k) { Key { k: low(k), m: m | M_SHIFT } } else { Key { k, m } }
+}
+/// Lee atajos escritos como "ctrl+shift+k", "f5" o "alt+up".
+pub fn key_parse(s: str) -> Option<Key> {
+    let m: u8 = 0
+    let k: u32 = 0
+    for p in std.text.split(std.text.lower(s.trim()), "+") {
+        match p {
+            "ctrl" | "cmd" => { m = m | M_CTRL },
+            "alt" => { m = m | M_ALT },
+            "shift" => { m = m | M_SHIFT },
+            "enter" => { k = K_ENTER },
+            "tab" => { k = K_TAB },
+            "esc" | "escape" => { k = K_ESC },
+            "up" => { k = K_UP },
+            "down" => { k = K_DOWN },
+            "left" => { k = K_LEFT },
+            "right" => { k = K_RIGHT },
+            "home" => { k = K_HOME },
+            "end" => { k = K_END },
+            "delete" => { k = K_DEL },
+            "backspace" => { k = K_BACK },
+            "pageup" => { k = K_PGUP },
+            "pagedown" => { k = K_PGDN },
+            _ => {
+                if p.is_empty() { return .None }
+                if clen(p, 0) == p.len() {
+                    k = ch(p, 0)
+                } else if p.starts_with("f") {
+                    k = K_F + number(tail(p, 1))?.to_u32()
+                } else {
+                    return .None
+                }
+            },
+        }
+    }
+    if k == 0 { .None } else { .Some(Key { k, m }) }
+}
+/// Número entero escrito en `s`, o nada si no lo es.
+pub fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 12 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i).to_u32()
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+pub struct Named { id: str, title: str }
+pub struct Bind { key: Key, label: str, cmd: str }
+pub struct ThemeRef { label: str, path: str, light: bool }
+pub struct SnipRef { lang: str, path: str }
+pub struct Ext {
+    name: str,
+    title: str,
+    desc: str,
+    /// Carpeta donde está, o "" si viene incluida.
+    dir: str = "",
+    commands: Vec<Named> = [],
+    keys: Vec<Bind> = [],
+    themes: Vec<ThemeRef> = [],
+    snippets: Vec<SnipRef> = [],
+    contributes: std.json.Value = .Null,
+}
+/// Los textos tipo "%algo%" son traducciones de VS Code que no cargamos.
+priv fn nls(s: str, other: str) -> str { if s.is_empty() || s.starts_with("%") { other.clone() } else { s.clone() } }
+
+pub fn ext_parse(src: str, dir: str) -> Option<Ext> {
+    let v = jsonc(src)?
+    let name = js(v, "name")
+    if name.is_empty() { return .None }
+    let x = Ext { name: name.clone(), title: nls(js(v, "displayName"), name), desc: nls(js(v, "description"), ""), dir: dir.clone() }
+    let .Some(c) = v.get_view("contributes") else { return .Some(x) }
+    if c.get_view("themes") is .Some(l) {
+        for i in 0..l.len() {
+            if l.at_view(i) is .Some(t) {
+                let ui = js(t, "uiTheme")
+                x.themes.push(ThemeRef { label: nls(js(t, "label"), name), path: js(t, "path"), light: ui.starts_with("vs") && !ui.contains("dark") })
+            }
+        }
+    }
+    if c.get_view("snippets") is .Some(l) {
+        for i in 0..l.len() {
+            if l.at_view(i) is .Some(t) { x.snippets.push(SnipRef { lang: js(t, "language"), path: js(t, "path") }) }
+        }
+    }
+    x.contributes = c.to_owned()
+    .Some(x)
+}
+/// Lenguajes que esta extensión sabe colorear.
+pub fn Ext.languages(x: Ext) -> Vec<str> {
+    let out: Vec<str> = []
+    if x.contributes.get_view("grammars") is .Some(l) {
+        for i in 0..l.len() {
+            if l.at_view(i) is .Some(g) {
+                let id = js(g, "language")
+                if !id.is_empty() && !(out.any { s => s == id }) { out.push(id) }
+            }
+        }
+    }
+    out
+}
+pub fn Ext.useful(x: Ext) -> bool {
+    !x.commands.is_empty() || !x.themes.is_empty() || !x.snippets.is_empty() || jhas(x.contributes, "txLanguages") || !x.languages().is_empty()
+}
+priv fn count(mut out: Vec<str>, n: u64, one: str, many: str) {
+    if n > 0 { out.push("$n ${if n == 1 { one.clone() } else { many.clone() }}") }
+}
+/// "3 temas, 1 lenguaje"
+pub fn Ext.summary(x: Ext) -> str {
+    let out: Vec<str> = []
+    count(mut out, x.commands.len(), "comando", "comandos")
+    count(mut out, x.themes.len(), "tema", "temas")
+    count(mut out, x.languages().len(), "lenguaje", "lenguajes")
+    count(mut out, x.snippets.len(), "grupo de snippets", "grupos de snippets")
+    std.text.join(out, ", ")
+}
+pub fn Ext.load(x: Ext, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let rel = if rel.starts_with("./") { tail(rel, 2) } else { rel.clone() }
+    if x.dir.is_empty() { return if rel == "snippets.json" { .Some(snippets_json()) } else { .None } }
+    let b = (try std.sys.Fs.read(join(x.dir, rel))).ok()?
+    .Some(std.text.from_utf8_lossy(b))
+}
+pub fn Ext.theme(x: Ext, i: u64) -> Option<Theme> needs { std.sys.Fs } {
+    let path = x.themes[i].path.clone()
+    let chain: Vec<std.json.Value> = [jsonc(x.load(path)?)?]
+    let dir = dir_of(path)
+    while chain.len() < 6 {
+        let inc = js(chain[chain.len() - 1], "include")
+        if inc.is_empty() { break }
+        let rel = if inc.starts_with("./") { tail(inc, 2) } else { inc }
+        let .Some(s) = x.load(join(dir, rel)) else { break }
+        let .Some(v) = jsonc(s) else { break }
+        chain.push(v)
+    }
+    .Some(theme_from(x.themes[i].label, chain, x.themes[i].light))
+}
+/// Dónde está el archivo de cada gramática. Solo se lee al abrir algo que la use.
+pub struct GrammarRef { scope: str, path: str }
+
+/// Suma al editor los lenguajes de la extensión.
+pub fn Ext.register(x: Ext, mut h: Hl, mut gs: Vec<GrammarRef>) needs { std.sys.Fs } {
+    if x.contributes.get_view("grammars") is .Some(l) {
+        for i in 0..l.len() {
+            let .Some(g) = l.at_view(i) else { continue }
+            let scope = js(g, "scopeName")
+            let path = js(g, "path")
+            if scope.is_empty() || path.is_empty() { continue }
+            gs.push(GrammarRef { scope: scope.clone(), path: join(x.dir, if path.starts_with("./") { tail(path, 2) } else { path }) })
+            let id = js(g, "language")
+            if !id.is_empty() { x.add_grammar(mut h, id, scope) }
+        }
+    }
+    if x.contributes.get_view("txLanguages") is .Some(l) {
+        for i in 0..l.len() {
+            let .Some(v) = l.at_view(i) else { continue }
+            let kw: Map<str, u8> = Map.new()
+            for w in move jstrs(v, "keywords") { kw.insert(w, T_KW) }
+            for w in move jstrs(v, "types") { kw.insert(w, T_TYPE) }
+            for w in move jstrs(v, "constants") { kw.insert(w, T_CONST) }
+            let b = jstrs(v, "blockComment")
+            let block = b.len() == 2 && !b[0].is_empty() && !b[1].is_empty()
+            let id = js(v, "id")
+            let q = js(v, "quotes")
+            h.langs.push(Lang {
+                id: id.clone(),
+                name: nls(js(v, "name"), id),
+                files: exts_of(jstrs(v, "extensions")),
+                line: jstrs(v, "lineComment"),
+                open: if block { b[0].clone() } else { "" },
+                close: if block { b[1].clone() } else { "" },
+                quotes: if q.is_empty() { "\"'" } else { q },
+                multi: if block { [Multi { open: b[0].clone(), close: b[1].clone(), t: T_COM }] } else { [] },
+                kw,
+            })
+        }
+    }
+}
+priv fn exts_of(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in v { out.push(std.text.lower(if e.contains(".") { cut_after(e, ".") } else { e.clone() })) }
+    out
+}
+priv fn Ext.add_grammar(x: Ext, mut h: Hl, id: str, scope: str) needs { std.sys.Fs } {
+    let .Some(ls) = x.contributes.get_view("languages") else { return }
+    for i in 0..ls.len() {
+        let .Some(l) = ls.at_view(i) else { continue }
+        if js(l, "id") != id { continue }
+        let files = exts_of(jstrs(l, "extensions"))
+        for f in jstrs(l, "filenames") { files.push("=$f") }
+        // Los lenguajes que ya trae el editor se quedan con su coloreado, que es más rápido.
+        let fresh: Vec<str> = []
+        for f in files {
+            let known = false
+            for j in 0..h.own { if (h.langs[j].files.any { y => y == f }) { known = true } }
+            if !known { fresh.push(f.clone()) }
+        }
+        if fresh.is_empty() { continue }
+        let line: Vec<str> = []
+        let b: Vec<str> = []
+        let cp = js(l, "configuration")
+        if !cp.is_empty() {
+            if jsonc(x.load(cp) ?? "") is .Some(conf) {
+                if conf.get_view("comments") is .Some(com) {
+                    let one = js(com, "lineComment")
+                    if one.is_empty() { if com.get_view("lineComment") is .Some(o) { one = js(o, "comment") } }
+                    if !one.is_empty() { line.push(one) }
+                    b = jstrs(com, "blockComment")
+                }
+            }
+        }
+        let names = jstrs(l, "aliases")
+        h.langs.push(Lang {
+            id: id.clone(),
+            name: if names.is_empty() { id.clone() } else { names[0].clone() },
+            mode: .Grammar,
+            files: fresh,
+            line,
+            open: if b.len() == 2 { b[0].clone() } else { "" },
+            close: if b.len() == 2 { b[1].clone() } else { "" },
+            scope: scope.clone(),
+        })
+    }
+}
+/// Las tres extensiones incluidas.
+pub fn builtin_exts() -> Vec<Ext> {
+    let langs: Vec<SnipRef> = []
+    for l in ["python", "javascript", "typescript", "rust", "html", "arduino"] { langs.push(SnipRef { lang: l.clone(), path: "snippets.json" }) }
+    [
+        Ext {
+            name: "texto", title: "Herramientas de texto", desc: "Ordenar, limpiar y transformar la selección",
+            commands: [
+                Named { id: "texto.ordenar", title: "Texto: ordenar líneas" },
+                Named { id: "texto.sin-repetidas", title: "Texto: quitar líneas repetidas" },
+                Named { id: "texto.mayusculas", title: "Texto: pasar a MAYÚSCULAS" },
+                Named { id: "texto.minusculas", title: "Texto: pasar a minúsculas" },
+                Named { id: "texto.limpiar", title: "Texto: quitar espacios al final de cada línea" },
+                Named { id: "texto.contar", title: "Texto: contar palabras y líneas" },
+            ],
+        },
+        Ext {
+            name: "ejecutar", title: "Ejecutar archivo", desc: "F5 guarda y corre el archivo abierto en la terminal",
+            commands: [Named { id: "ejecutar.archivo", title: "Ejecutar el archivo abierto" }],
+            keys: [Bind { key: Key { k: K_F + 5 }, label: "f5", cmd: "ejecutar.archivo" }],
+        },
+        Ext { name: "snippets", title: "Snippets básicos", desc: "Plantillas cortas para los lenguajes más usados", snippets: langs },
+    ]
+}
+/// Transforma un texto con uno de los comandos incluidos.
+pub fn transform(id: str, s: str) -> str {
+    match id {
+        "texto.mayusculas" => std.text.upper(s),
+        "texto.minusculas" => std.text.lower(s),
+        "texto.ordenar" => {
+            let l = std.text.split(s, "\n")
+            l.sort()
+            std.text.join(l, "\n")
+        },
+        "texto.sin-repetidas" => {
+            let seen: Map<str, bool> = Map.new()
+            let out: Vec<str> = []
+            for x in std.text.split(s, "\n") {
+                if !seen.contains_str(x) {
+                    seen.insert(x.clone(), true)
+                    out.push(x.clone())
+                }
+            }
+            std.text.join(out, "\n")
+        },
+        "texto.limpiar" => {
+            let out: Vec<str> = []
+            for x in std.text.split(s, "\n") { out.push(x.trim_end()) }
+            std.text.join(out, "\n")
+        },
+        _ => s.clone(),
+    }
+}
+/// Comillas seguras para armar comandos de shell con nombres raros.
+pub fn quote(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+/// Cómo se ejecuta un archivo según su lenguaje, o "" si no se sabe.
+pub fn runner(lang: str, file: str) -> str {
+    let f = quote(file)
+    match lang {
+        "python" => "python3 $f",
+        "javascript" => "node $f",
+        "typescript" => "npx tsx $f",
+        "rust" => "cargo run",
+        "blood" => "blood run",
+        "go" => "go run $f",
+        "shellscript" => "bash $f",
+        "ruby" => "ruby $f",
+        "php" => "php $f",
+        "lua" => "lua $f",
+        "c" => "cc $f -o /tmp/tx-salida && /tmp/tx-salida",
+        "cpp" => "c++ $f -o /tmp/tx-salida && /tmp/tx-salida",
+        "makefile" => "make",
+        _ => "",
+    }
+}
+
+pub struct Snip { lang: str, prefix: str, body: str, desc: str }
+pub fn snippets(src: str, lang: str) -> Vec<Snip> {
+    let out: Vec<Snip> = []
+    let v = jsonc(src) ?? .Null
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let .Some(s) = v.get_view(keys[i]) else { continue }
+            let sc = js(s, "scope")
+            if !sc.is_empty() && !(std.text.split(sc, ",").any { x => x.trim() == lang }) { continue }
+            let body = js(s, "body")
+            if body.is_empty() { body = std.text.join(jstrs(s, "body"), "\n") }
+            let pre = jstrs(s, "prefix")
+            let one = js(s, "prefix")
+            if !one.is_empty() { pre.push(one) }
+            for p in pre { out.push(Snip { lang: lang.clone(), prefix: p.clone(), body: body.clone(), desc: nls(js(s, "description"), keys[i]) }) }
+        }
+    }
+    out
+}
+priv struct Stop { n: u64, a: u64, b: u64 }
+priv fn fill_stops(s: str, from: u64, mut out: str, mut stops: Vec<Stop>, nested: bool) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 && i + 1 < s.len() {
+            let e = i + 1 + clen(s, i + 1)
+            out.push(s[i + 1..e])
+            i = e
+            continue
+        }
+        if c == 125 && nested { return i }
+        if c != 36 {
+            out.push(s[i..i + clen(s, i)])
+            i += clen(s, i)
+            continue
+        }
+        let brace = i + 1 < s.len() && s.byte(i + 1) == 123
+        let a = i + (if brace { 2 } else { 1 })
+        let j = a
+        while j < s.len() && is_word(ch(s, j)) { j += clen(s, j) }
+        if j == a {
+            out.push("$$")
+            i += 1
+            continue
+        }
+        let num = number(s[a..j].clone())
+        let start = out.len()
+        i = j
+        if brace {
+            if j < s.len() && s.byte(j) == 58 {
+                i = fill_stops(s, j + 1, mut out, mut stops, true)
+            } else if j < s.len() && s.byte(j) == 124 {
+                i = j + 1
+                while i < s.len() && s.byte(i) != 44 && s.byte(i) != 124 {
+                    out.push(s[i..i + clen(s, i)])
+                    i += clen(s, i)
+                }
+                i = seek(s, i, "}")
+            } else {
+                i = seek(s, i, "}")
+            }
+            i = umin(i + 1, s.len())
+        }
+        if num is .Some(n) { stops.push(Stop { n: if n == 0 { 1_000_000 } else { n }, a: start, b: out.len() }) }
+    }
+    i
+}
+/// Resuelve los huecos de un snippet. Devuelve el texto y el tramo a seleccionar.
+pub fn expand(body: str) -> (str, u64, u64) {
+    let out = ""
+    let stops: Vec<Stop> = []
+    let _ = fill_stops(body, 0, mut out, mut stops, false)
+    let best: Option<u64> = .None
+    for i in 0..stops.len() {
+        let s = stops[i]
+        let wins = true
+        if best is .Some(b) {
+            let o = stops[b]
+            // Entre huecos con el mismo número, el que trae texto manda.
+            let empty = s.a == s.b
+            let oe = o.a == o.b
+            wins = s.n < o.n || (s.n == o.n && ((!empty && oe) || (empty == oe && s.a < o.a)))
+        }
+        if wins { best = .Some(i) }
+    }
+    let a = out.len()
+    let b = out.len()
+    if best is .Some(i) {
+        a = stops[i].a
+        b = stops[i].b
+    }
+    (out, a, b)
+}
+
+test "snippet con huecos" {
+    let a = expand("for $${1:i} in $$2 {\n\t$$0\n}")
+    assert a.0 == "for i in  {\n\t\n}" && a.1 == 4 && a.2 == 5
+    let b = expand("a\\$$b $${1|x,y|} $${TM_X:z}")
+    assert b.0 == "a$$b x z" && b.1 == 4 && b.2 == 5
+    let c = expand("$${1:a $${2:b}} }")
+    assert c.0 == "a b }" && c.1 == 0 && c.2 == 3
+}
+test "extensiones incluidas y atajos" {
+    for l in ["python", "rust", "html"] { assert !snippets(snippets_json(), l).is_empty() }
+    assert transform("texto.ordenar", "b\na\na") == "a\na\nb"
+    assert transform("texto.sin-repetidas", "b\na\nb") == "b\na"
+    assert quote("a'b") == "'a'\\''b'"
+    assert key_parse("ctrl+shift+k") is .Some(k) && k == Key { k: 107, m: M_CTRL | M_SHIFT }
+    assert key_parse("f5") is .Some(k) && k == Key { k: K_F + 5 }
+    assert key_of(80, M_CTRL) == Key { k: 112, m: M_CTRL | M_SHIFT }
+}

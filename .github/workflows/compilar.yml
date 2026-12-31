@@ -41,11 +41,50 @@ jobs:
           name: tx-${{ matrix.target }}
           path: listo/*
           retention-days: 3
+  blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 para que el binario sirva de ahí en adelante.
+          - { os: ubuntu-22.04, target: linux-x86_64, sha: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b }
+          - { os: ubuntu-22.04-arm, target: linux-arm64, sha: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce }
+          - { os: macos-15, target: macos-arm64, sha: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 }
+    runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_CPU: generic
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar Blood 0.0.28
+        run: |
+          mkdir -p "$HOME/blood"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-${{ matrix.target }}.tar.gz -o "$HOME/blood.tgz"
+          echo "${{ matrix.sha }}  $HOME/blood.tgz" | shasum -a 256 -c
+          tar xzf "$HOME/blood.tgz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      # Blood pide Clang 16 o más nuevo y Ubuntu 22.04 trae uno anterior.
+      - if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          sudo bash /tmp/llvm.sh 18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - run: blood test
+      - run: mkdir ../listo && blood build --release -o ../listo/txb-${{ matrix.target }}
+      - run: ../listo/txb-${{ matrix.target }} --version && ../listo/txb-${{ matrix.target }} --medir src/main.blood
+      - uses: actions/upload-artifact@v4
+        with:
+          name: txb-${{ matrix.target }}
+          path: listo/*
+          retention-days: 3
   # Los binarios quedan en la rama "descargas", de donde los baja instalar.sh.
   # Es una rama de un solo commit: no engorda el historial del código.
   publicar:
     if: github.event_name == 'push'
-    needs: binarios
+    needs: [binarios, blood]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -57,8 +96,8 @@ jobs:
           merge-multiple: true
       - run: |
           cd listo
-          sha256sum tx-* > SHA256SUMS
-          echo "Binarios de tx compilados desde $GITHUB_SHA. Se instalan con instalar.sh." > README.md
+          sha256sum tx* > SHA256SUMS
+          echo "Binarios de tx (Rust) y txb (Blood) compilados desde $GITHUB_SHA. Se instalan con instalar.sh." > README.md
           git init -q -b descargas
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

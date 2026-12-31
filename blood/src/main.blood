@@ -1,0 +1,434 @@
+/// Arranque, línea de comandos y bucle principal.
+namespace txb
+
+const VERSION: str = "0.2.0"
+
+priv fn say_out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+priv fn conf_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TX_CONFIG") is .Some(d) { return d }
+    let base = std.sys.Env.var("XDG_CONFIG_HOME") ?? join(home_dir(), ".config")
+    join(base, "tx")
+}
+priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+priv fn help() -> str {
+    """
+txb $VERSION: editor de código para la terminal, hecho en Blood
+
+Uso:
+  txb                     abre la carpeta actual
+  txb CARPETA             abre esa carpeta
+  txb ARCHIVO[:LÍNEA]     abre un archivo
+  txb ext                 lista las extensiones y dónde se instalan
+  txb ext buscar TEXTO    busca en la tienda Open VSX
+  txb ext instalar ID     instala autor.nombre o un archivo .vsix
+  txb ext quitar ID       desinstala
+  txb --medir [ARCHIVO]   mide cuánto tarda en pintar la primera pantalla
+
+Atajos:
+${keys_help()}
+"""
+}
+priv fn ext_cmd(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let conf = conf_dir()
+    let dir = join(conf, "extensiones")
+    let what = if a.len() > 1 { a[1].clone() } else { "" }
+    if a.len() == 1 {
+        say_out("Carpeta de extensiones: $dir\n")
+        for x in all_exts(conf, home_dir()) {
+            say_out("  ${x.title}${std.text.repeat(" ", sub(28, sw(x.title)))} ${x.summary()}  (${if x.dir.is_empty() { "incluida" } else { x.dir.clone() }})")
+        }
+        return 0
+    }
+    if what == "buscar" {
+        let q: Vec<str> = []
+        for i in 2..a.len() { q.push(a[i].clone()) }
+        match store_search(shop_url(), std.text.join(q, " ")) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("No se pudo buscar: $e")
+                return 1
+            },
+            .Ok(v) => {
+                for x in v { say_out("  ${x.id}${std.text.repeat(" ", sub(44, sw(x.id)))} ${clip("${x.title}. ${x.desc}", 90)}") }
+                say_out("\nPara instalar: txb ext instalar ID")
+                return 0
+            },
+        }
+    }
+    if what == "instalar" && a.len() > 2 {
+        match store_install(shop_url(), a[2], dir) {
+            .Err(e) => {
+                std.sys.Stdio.eprintln("No se instaló ${a[2]}: $e")
+                return 1
+            },
+            .Ok(x) => {
+                say_out("Instalada ${x.note}")
+                return 0
+            },
+        }
+    }
+    if what == "quitar" && a.len() > 2 && valid_id(a[2]) {
+        let d = join(dir, std.text.lower(a[2]))
+        if !is_dir(d) {
+            std.sys.Stdio.eprintln("No se quitó ${a[2]}: no está instalada")
+            return 1
+        }
+        std.sys.Fs.remove_tree(d) catch { _ => {
+            std.sys.Stdio.eprintln("No se quitó ${a[2]}: no pude borrar $d")
+            return 1
+        } }
+        say_out("Quitada ${a[2]}")
+        return 0
+    }
+    std.sys.Stdio.eprintln("Uso: txb ext [buscar TEXTO | instalar ID | quitar ID]")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup } {
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.tasks.PoolTasks, std.sys.FsSys } {
+    let t0 = std.perf.now_ns()
+    let args: Vec<str> = []
+    while std.sys.Env.arg(args.len()) is .Some(x) { args.push(x) }
+    let first = if args.is_empty() { "" } else { args[0].clone() }
+    match first {
+        "-h" | "--help" => {
+            say_out(help())
+            return 0
+        },
+        "-V" | "--version" => {
+            say_out("txb $VERSION")
+            return 0
+        },
+        "ext" => return ext_cmd(args),
+        _ => {},
+    }
+    let measure = first == "--medir"
+    if measure { first = if args.len() > 1 { args[1].clone() } else { "" } }
+    let cwd = std.sys.cwd() ?? "/"
+    let root = cwd.clone()
+    let file = ""
+    let line: Option<Pos> = .None
+    if !first.is_empty() {
+        let p = join(cwd, first)
+        if !exists(p) {
+            // archivo:línea o archivo:línea:columna
+            let c = std.text.rfind(p, ":") ?? 0
+            if c > 0 && number(tail(p, c + 1)) is .Some(num) {
+                let n = num
+                let q = p[0..c].clone()
+                let d = std.text.rfind(q, ":") ?? 0
+                if !exists(q) && d > 0 && number(tail(q, d + 1)) is .Some(m) {
+                    q = q[0..d].clone()
+                    n = m
+                }
+                if exists(q) {
+                    p = q
+                    line = .Some(Pos { l: sub(n, 1), c: 0 })
+                }
+            }
+        }
+        p = std.path.normalize(p)
+        if is_dir(p) {
+            root = p
+        } else {
+            if !inside(p, cwd) { root = dir_of(p) }
+            file = p
+        }
+    }
+    let conf = conf_dir()
+    let cfg = (try std.json.Value.parse_bytes((try std.sys.Fs.read(join(conf, "config.json"))).ok() ?? [])).ok() ?? .Null
+    let color = std.sys.Env.var("COLORTERM") ?? ""
+    let paint = Paint { rgb: color.contains("truecolor") || color.contains("24bit") }
+
+    let h = if measure { terminal.Host.from_fds(-1, -1) } else { terminal.Host.open_options(terminal.HostOptions { probes: false }) }
+    if !measure && !h.is_tty() {
+        let _ = h.close()
+        std.sys.Stdio.eprintln("txb necesita una terminal interactiva")
+        return 1
+    }
+    let ws = h.size()
+    let w: u64 = if ws.ws_col == 0 { 100 } else { ws.ws_col.to_u64() }
+    let rows: u64 = if ws.ws_row == 0 { 30 } else { ws.ws_row.to_u64() }
+    let a = App.new(root, conf, cfg, w, rows)
+    if !file.is_empty() {
+        if exists(file) {
+            let _ = a.open(file, line)
+        } else {
+            a.add_doc(0, Doc.new(a.hl, file, ""))
+            a.say("Archivo nuevo: se crea al guardar")
+        }
+    }
+    a.draw()
+    paint.frame(a.grid, a.cursor)
+    if measure {
+        let _ = h.close()
+        let _ = try std.sys.Stdio.write_out(paint.out)
+        let us = (std.perf.now_ns() - t0) / 1000
+        say_out("\u{1b}[0m\u{1b}[2J\u{1b}[HPrimera pantalla lista en ${ms_text(us)} ms")
+        return 0
+    }
+    let _ = h.set_cursor_shape(.Bar)
+    let _ = h.write(paint.out)
+    a.boot = ms_text((std.perf.now_ns() - t0) / 1000)
+    a.after_first_frame()
+
+    // Si se cierra la ventana, el aviso (SIGHUP) no debe matar el proceso antes
+    // de rescatar lo que no se había guardado.
+    let hup = (try std.sys.Signals.open([.Hup])).ok()
+    let home = home_dir()
+    let shop = shop_url()
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    let ok = true
+    scope {
+        let one = fork { work(jobs, done, waker, conf, home, shop) }
+        let two = fork { work(jobs, done, waker, conf, home, shop) }
+        ok = run_ui(mut a, mut h, mut paint, wake, jobs, done, shell, t0)
+        let _ = h.close()
+        if !ok { rescue(a) }
+        // Si queda una descarga a medias no se espera: se sale de una vez.
+        std.sys.Process.exit(if ok { 0 } else { 1 })
+        one.join_ok()
+        two.join_ok()
+    }
+    jobs.release()
+    done.release()
+    wake.close()
+    match hup {
+        .Some(x) => { let _ = try std.sys.Signals.close(x) },
+        .None => {},
+    }
+    0
+    }
+}
+priv fn ms_text(us: u64) -> str { "${us / 1000}.${us / 100 % 10}" }
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Msg>, waker: terminal.Waker, conf: str, home: str, shop: str) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    loop {
+        let j = jobs.recv() catch { _ => return }
+        for m in move do_job(j, conf, home, shop) { let _ = done.send(m) }
+        let _ = waker.wake()
+    }
+}
+/// Si se pierde la terminal, lo que no estaba guardado queda en una carpeta aparte.
+priv fn rescue(a: App) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let dir = join(a.conf, "recuperado")
+    for i in 0..a.docs.len() {
+        if !a.docs[i].dirty() { continue }
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let p = join(dir, "${std.sys.Clock.wall().ns / 1_000_000_000}-$i-${std.text.replace(a.docs[i].name(), " ", "-")}")
+        if write_file(p, a.docs[i].bytes()).is_none() { std.sys.Stdio.eprintln("Cambios sin guardar de ${a.docs[i].name()} rescatados en $p") }
+    }
+}
+
+/// El proceso de una terminal integrada.
+priv struct Slot { id: u64, p: pty.Pty, cols: u64, rows: u64 }
+priv struct Later { due: u64, j: Job }
+
+/// Atiende teclas, respuestas y terminales hasta salir. Devuelve false si se
+/// perdió la terminal.
+priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: terminal.WakeChannel, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Msg>, shell: str, t0: u64) -> bool
+    needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+{
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 80, 24)
+    let input: Vec<u8> = Vec.filled(16384, 0u8)
+    let slots = Vec.new_linear<Slot>()
+    // Búsquedas que esperan a que la persona termine de teclear.
+    let later: Vec<Later> = []
+    let refresh_at: u64 = 0
+    let alive = true
+    while alive && !a.quit {
+        // Pedidos que dejó el editor.
+        for j in move std.mem.take(mut a.jobs) {
+            let wait: u64 = match j { .Grep(_, _, _) => 60, .Store(_, _) => 300, _ => 0 }
+            if wait == 0 {
+                let _ = jobs.send(j)
+            } else {
+                later.clear()
+                later.push(Later { due: std.perf.now_ns() + wait * 1_000_000, j })
+            }
+        }
+        if a.copied is .Some(s) {
+            let _ = h.write(terminal.clip_seq(s))
+            a.copied = .None
+        }
+        for n in move std.mem.take(mut a.open_terms) { open_term(mut a, mut slots, n, shell) }
+        for id in move std.mem.take(mut a.shut_terms) {
+            if (slots.find_index { s => s.id == id }) is .Some(i) { drop_slot(mut slots, i) }
+        }
+        a.draw()
+        paint.frame(a.grid, a.cursor)
+        if !h.write(paint.out) {
+            alive = false
+            break
+        }
+        let pending = feed_terms(mut a, mut slots)
+
+        // Cuánto dormir: hasta lo primero que venza.
+        let now = std.perf.now_ns()
+        let due: u64 = 0
+        if pending { due = now + 5_000_000 } else if slots.len() > 1 { due = now + 60_000_000 }
+        if !later.is_empty() { due = sooner(due, later[0].due) }
+        if a.term_dirty {
+            if refresh_at == 0 { refresh_at = now + 400_000_000 }
+            due = sooner(due, refresh_at)
+        }
+        due = u.wait_deadline(due)
+        let extra: i32 = if a.term_tab < a.terms.len() { fd_of(slots, a.terms[a.term_tab].id) } else { -1 }
+        let ns: i64 = if due == 0 { -1 } else if due <= now { 0 } else { (due - now).to_i64() }
+        let r = wake.wait_host(mut h, extra, ns)
+        a.now = (std.perf.now_ns() - t0) / 1_000_000
+        if r < 0 {
+            alive = false
+            break
+        }
+        if r & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 {
+            let z = h.size()
+            if z.ws_col > 0 && z.ws_row > 0 { a.resize(z.ws_col.to_u64(), z.ws_row.to_u64()) }
+            paint.w = 0
+        }
+        if r & terminal.WAIT_INPUT != 0 {
+            let n = h.read(1, mut input)
+            if n < 0 {
+                alive = false
+                break
+            }
+            u.keys_from_host(h)
+            on_input(mut a, mut u, input[0..n.to_u64()])
+        } else if u.wait_deadline(0) != 0 {
+            on_input(mut a, mut u, input[0..0])
+        }
+        loop {
+            match done.try_recv() {
+                .Ok(m) => a.msg(m),
+                .Err(_) => break,
+            }
+        }
+        read_terms(mut a, mut slots)
+        let now = std.perf.now_ns()
+        if !later.is_empty() && later[0].due <= now { if later.try_pop() is .Some(l) { let _ = jobs.send(l.j) } }
+        // Tras actividad en la terminal integrada se revisa si cambiaron archivos.
+        if a.term_dirty && refresh_at != 0 && refresh_at <= now {
+            a.term_dirty = false
+            refresh_at = 0
+            a.refresh()
+        }
+    }
+    Vec.drain_with<Slot>(move slots) { move s => end_slot(s) }
+    alive
+}
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 || b < a { b } else { a } }
+priv fn fd_of(slots: Vec<Slot>, id: u64) -> i32 {
+    for i in 0..slots.len() { if slots[i].id == id { return slots[i].p.wait_handle().as_raw_fd() ?? -1 } }
+    -1
+}
+priv fn open_term(mut a: App, mut slots: Vec<Slot>, n: NewTerm, shell: str) needs { pty.PtySys } {
+    let o = pty.SpawnOptions.new(pty.WinSize.new(n.rows.to_u16(), n.cols.to_u16()))
+    o.cwd = a.root.clone()
+    o.env = .Overlay { set: [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TX", "1")] }
+    match try pty.Pty.spawn(shell, [], o) {
+        .Ok(p) => slots.push_linear(Slot { id: n.id, p, cols: n.cols, rows: n.rows }),
+        .Err(_) => {
+            a.term_exit(n.id)
+            a.err("No pude abrir la terminal: $shell no arrancó")
+        },
+    }
+}
+/// Envía a cada shell lo tecleado y su tamaño. Devuelve true si algo quedó pendiente.
+priv fn feed_terms(mut a: App, mut slots: Vec<Slot>) -> bool needs { std.os.Libc, pty.PtySys } {
+    let pending = false
+    for i in 0..slots.len() {
+        let id = slots[i].id
+        let .Some(t) = (a.terms.find_index { x => x.id == id }) else { continue }
+        if slots[i].cols != a.terms[t].cols || slots[i].rows != a.terms[t].rows {
+            slots[i].cols = a.terms[t].cols
+            slots[i].rows = a.terms[t].rows
+            let _ = try slots[i].p.resize(pty.WinSize.new(slots[i].rows.to_u16(), slots[i].cols.to_u16()))
+        }
+        if a.terms[t].out.len() > 0 {
+            let n = (try slots[i].p.write_some(a.terms[t].out)).ok() ?? 0
+            a.terms[t].out.consume(n)
+            if a.terms[t].out.len() > 0 { pending = true }
+        }
+    }
+    pending
+}
+priv fn end_slot(move s: Slot) needs { std.os.Libc, pty.PtySys } {
+    let Slot { p, .. } = s
+    let _ = p.kill_and_close()
+}
+priv fn drop_slot(mut slots: Vec<Slot>, i: u64) needs { std.os.Libc, pty.PtySys } {
+    match slots.try_remove(i) {
+        .Some(s) => end_slot(s),
+        .None => {},
+    }
+}
+priv fn read_terms(mut a: App, mut slots: Vec<Slot>) needs { std.os.Libc, pty.PtySys } {
+    let start = std.perf.now_ns()
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < slots.len() {
+        let id = slots[i].id
+        let over = false
+        let t = a.terms.find_index { x => x.id == id }
+        // Se atiende lo pendiente sin pasar de unos ms, para que la pantalla siga viva.
+        while std.perf.now_ns() - start < 8_000_000 {
+            b.clear()
+            let n = (try slots[i].p.read_within(mut b, std.time.millis(0))).ok() ?? { break }
+            if n == 0 { break }
+            if t is .Some(k) { a.terms[k].output(b) }
+            a.term_dirty = true
+        }
+        over = slots[i].p.is_eof() || slots[i].p.try_wait().is_some()
+        if over {
+            drop_slot(mut slots, i)
+            a.term_exit(id)
+            a.shut_terms.clear()
+        } else {
+            i += 1
+        }
+    }
+}
+priv fn on_input(mut a: App, mut u: terminal.Screen, bytes: [u8]) needs { std.sys.Fs } {
+    let part = bytes
+    loop {
+        let ev = u.read_event(part)
+        part = bytes[0..0]
+        match ev {
+            .None => return,
+            .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { if key_from(code, mods) is .Some(k) { a.key(k) } },
+            .Paste { span } => {
+                let s = std.text.from_utf8_lossy(u.rx.view_span(span))
+                a.paste(s)
+            },
+            .Focus { gained } => if gained { a.refresh() },
+            .Mouse { kind, button, col, row, .. } => {
+                let x = col.to_u64()
+                let y = row.to_u64()
+                match kind {
+                    terminal.MOUSE_PRESS => if button == 0 { a.mouse_down(x, y) },
+                    terminal.MOUSE_DRAG => a.mouse_drag(x, y),
+                    terminal.MOUSE_RELEASE => a.mouse_up(),
+                    terminal.MOUSE_SCROLL_UP => a.wheel(-1, x, y),
+                    terminal.MOUSE_SCROLL_DOWN => a.wheel(1, x, y),
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        if a.quit { return }
+    }
+}
+priv fn key_from(code: u32, mods: u8) -> Option<Key> {
+    let m: u8 = 0
+    if mods & terminal.MOD_SHIFT != 0 { m = m | M_SHIFT }
+    if mods & terminal.MOD_CTRL != 0 { m = m | M_CTRL }
+    if mods & terminal.MOD_ALT != 0 { m = m | M_ALT }
+    for p in [(terminal.KEY_ENTER, K_ENTER), (terminal.KEY_TAB, K_TAB), (terminal.KEY_ESCAPE, K_ESC), (terminal.KEY_BACKSPACE, K_BACK), (terminal.KEY_DELETE, K_DEL), (terminal.KEY_UP, K_UP), (terminal.KEY_DOWN, K_DOWN), (terminal.KEY_LEFT, K_LEFT), (terminal.KEY_RIGHT, K_RIGHT), (terminal.KEY_HOME, K_HOME), (terminal.KEY_END, K_END), (terminal.KEY_PAGE_UP, K_PGUP), (terminal.KEY_PAGE_DOWN, K_PGDN)] {
+        if p.0 == code { return .Some(key_of(p.1, m)) }
+    }
+    if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { return .Some(key_of(K_F + 1 + code - terminal.KEY_F1, m)) }
+    if code < 32 || code >= 0x110000 || (code >= 0xe000 && code < 0xf900) { return .None }
+    .Some(key_of(code, m))
+}

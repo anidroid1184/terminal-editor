@@ -1,0 +1,252 @@
+/// Temas propios y lectura de temas de VS Code.
+namespace txb
+
+@derive(Eq)
+pub struct Theme {
+    name: str,
+    light: bool,
+    bg: u32,
+    panel: u32,
+    line: u32,
+    fg: u32,
+    dim: u32,
+    accent: u32,
+    on_accent: u32,
+    sel: u32,
+    find: u32,
+    add: u32,
+    modi: u32,
+    del: u32,
+    tok: Vec<u32>,
+    ansi: Vec<u32>,
+}
+priv fn ansi_dark() -> Vec<u32> {
+    [0x2a3440, 0xf0716e, 0x8fd07a, 0xf0c060, 0x6cb2f5, 0xd394ea, 0x5fd0cf, 0xc8d2dc, 0x5d6b7a, 0xff8a86, 0xa8e494, 0xffd47e, 0x8cc6ff, 0xe4b0f8, 0x84e4e2, 0xf2f6fa]
+}
+pub const THEMES: u64 = 3
+pub fn theme_name(i: u64) -> str { match i { 0 => "Marea (oscuro)", 1 => "Papel (claro)", _ => "Brasa (oscuro cálido)" } }
+/// Los temas incluidos.
+pub fn theme_of(i: u64) -> Theme {
+    // Orden de tok: texto, clave, tipo, cadena, número, comentario, función,
+    // constante, operador, etiqueta, atributo, título, variable.
+    match i {
+        0 => Theme {
+            name: theme_name(0), light: false, bg: 0x0f1a20, panel: 0x0b1419, line: 0x16262e, fg: 0xd3dfe4, dim: 0x5f7783,
+            accent: 0x4fd1b5, on_accent: 0x06201a, sel: 0x23505a, find: 0x6b5a1e, add: 0x7fd88f, modi: 0xe8c068, del: 0xf0716e,
+            tok: [0xd3dfe4, 0xff8f7a, 0x7cc7ff, 0xb5e07a, 0xf5b96b, 0x5f7f8c, 0x6fe3cc, 0xf5b96b, 0x8fa9b5, 0xff8f7a, 0xf2d27c, 0x4fd1b5, 0xb9cbe6],
+            ansi: ansi_dark(),
+        },
+        1 => Theme {
+            name: theme_name(1), light: true, bg: 0xffffff, panel: 0xf1f4f5, line: 0xeaf3f1, fg: 0x1f2a30, dim: 0x7a8a92,
+            accent: 0x0b7a66, on_accent: 0xffffff, sel: 0xb9e3da, find: 0xffe28a, add: 0x2f7d32, modi: 0x9a6700, del: 0xc0362f,
+            tok: [0x1f2a30, 0xb3261e, 0x1d62b8, 0x3a7a1c, 0x9a5b00, 0x7a8a92, 0x0b7a66, 0x9a5b00, 0x55656d, 0xb3261e, 0x8a5a00, 0x0b7a66, 0x33507a],
+            ansi: [0x2b2f36, 0xc0362f, 0x2f7d32, 0x9a6700, 0x1d62b8, 0x8a3fb0, 0x0f7a80, 0x6b7280, 0x4b5563, 0xd64a42, 0x3f9142, 0xb07a08, 0x2f78d4, 0xa050c8, 0x178f96, 0x1f2328],
+        },
+        _ => Theme {
+            name: theme_name(2), light: false, bg: 0x211a1d, panel: 0x1a1417, line: 0x2e2428, fg: 0xeadfd8, dim: 0x8a7576,
+            accent: 0xff9466, on_accent: 0x2b1108, sel: 0x5a3a3c, find: 0x6b5520, add: 0xa8cf7a, modi: 0xf0c060, del: 0xf0716e,
+            tok: [0xeadfd8, 0xff7f8a, 0xf0b0d0, 0xc9d67a, 0xf7a86b, 0x8a7576, 0xffb37a, 0xf7a86b, 0xb09a98, 0xff7f8a, 0xf2cf86, 0xff9466, 0xd8c0e0],
+            ansi: ansi_dark(),
+        },
+    }
+}
+priv fn nib(b: u8) -> Option<u32> {
+    let c = b.to_u32()
+    if c >= 48 && c <= 57 { .Some(c - 48) } else if c >= 97 && c <= 102 { .Some(c - 87) } else if c >= 65 && c <= 70 { .Some(c - 55) } else { .None }
+}
+/// "#rgb", "#rrggbb" o con transparencia sobre `over`.
+priv fn hex(s: str, over: u32) -> Option<u32> {
+    if !s.starts_with("#") { return .None }
+    let d: Vec<u32> = []
+    for i in 1..s.len() { d.push(nib(s.byte(i))?) }
+    if d.len() == 3 || d.len() == 4 {
+        let e: Vec<u32> = []
+        for x in d {
+            e.push(x)
+            e.push(x)
+        }
+        d = move e
+    }
+    if d.len() < 6 { return .None }
+    let c: u32 = 0
+    for i in 0u64..6 { c = c * 16 + d[i] }
+    let a: u32 = if d.len() >= 8 { d[6] * 16 + d[7] } else { 255 }
+    .Some(mix(over, c, a.to_f64() / 255.0))
+}
+/// Lee JSON con comentarios y comas finales, como los de VS Code.
+pub fn jsonc(s: str) -> Option<std.json.Value> {
+    let from: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    if (try std.json.Value.parse(s[from..s.len()])).ok() is .Some(v) { return .Some(v) }
+    let out = std.text.with_capacity(s.len())
+    let i = from
+    // Lo que se copia tal cual va por tramos: `a` es donde empieza el tramo.
+    let a = from
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == 34 {
+            i += 1
+            while i < n && s.byte(i) != 34 { i += if s.byte(i) == 92 { 2 } else { 1 } }
+            i = umin(i + 1, n)
+        } else if c == 47 && at(s, i, "//") {
+            out.push(s[a..i])
+            i = seek(s, i, "\n")
+            a = i
+        } else if c == 47 && at(s, i, "/*") {
+            out.push(s[a..i])
+            i = umin(seek(s, i + 2, "*/") + 2, n)
+            a = i
+        } else if c == 125 || c == 93 {
+            out.push(s[a..i])
+            a = i
+            let t = out.trim_end_view().len()
+            if t > 0 && out.byte(t - 1) == 44 { out = out[0..t - 1].clone() }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[a..n])
+    (try std.json.Value.parse(out)).ok()
+}
+priv fn color(chain: Vec<std.json.Value>, keys: Vec<str>, over: u32) -> Option<u32> {
+    for k in keys {
+        for v in chain {
+            if v.get_view("colors") is .Some(c) {
+                let s = js(c, k)
+                if !s.is_empty() {
+                    if hex(s, over) is .Some(x) { return .Some(x) }
+                    break
+                }
+            }
+        }
+    }
+    .None
+}
+priv fn lum(c: u32) -> u32 { ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255) }
+priv struct Tinted { scope: str, c: u32 }
+/// Alcances que mejor describen cada tipo de token, del más preciso al más general.
+priv fn wanted_scopes(t: u8) -> str {
+    match t {
+        T_KW => "keyword.control keyword storage.type storage",
+        T_TYPE => "entity.name.type.class entity.name.type entity.name.class support.type support.class",
+        T_STR => "string.quoted string",
+        T_NUM => "constant.numeric constant",
+        T_COM => "comment.line comment",
+        T_FUNC => "entity.name.function support.function meta.function-call",
+        T_CONST => "constant.language constant",
+        T_OP => "keyword.operator punctuation",
+        T_TAG => "entity.name.tag",
+        T_ATTR => "entity.other.attribute-name support.type.property-name.json support.type.property-name",
+        T_HEAD => "markup.heading entity.name.section",
+        T_VAR => "variable.other.property variable.other variable",
+        _ => "",
+    }
+}
+priv fn paint_of(rules: Vec<Tinted>, scope: str) -> Option<u32> {
+    let s = scope.clone()
+    loop {
+        let i = rules.len()
+        while i > 0 {
+            i -= 1
+            if rules[i].scope == s { return .Some(rules[i].c) }
+        }
+        let p = std.text.rfind(s, ".") catch { NotFound {} => return .None }
+        s = s[0..p].clone()
+        // Un alcance de un solo nivel, como "entity", es demasiado general.
+        let ok = s.contains(".") || s == "keyword" || s == "string" || s == "comment" || s == "constant" || s == "storage" || s == "variable"
+        if !ok { return .None }
+    }
+}
+/// Convierte un tema de VS Code. `chain` trae el tema y luego lo que incluye.
+pub fn theme_from(name: str, chain: Vec<std.json.Value>, light: bool) -> Theme {
+    let kind = js(chain[0], "type")
+    let light = if kind == "light" { true } else if kind == "dark" { false } else { light }
+    let t = theme_of(if light { 1 } else { 0 })
+    t.name = name.clone()
+    t.light = light
+    let base = color(chain, ["editor.background"], 0) ?? t.bg
+    t.bg = base
+    t.fg = color(chain, ["editor.foreground", "foreground"], base) ?? t.fg
+    t.panel = color(chain, ["sideBar.background", "activityBar.background"], base) ?? mix(base, 0, 0.12)
+    t.line = color(chain, ["editor.lineHighlightBackground"], base) ?? base
+    if t.line == base { t.line = mix(base, t.fg, 0.06) }
+    t.dim = color(chain, ["editorLineNumber.foreground"], base) ?? mix(base, t.fg, 0.4)
+    t.sel = color(chain, ["editor.selectionBackground"], base) ?? mix(base, t.fg, 0.22)
+    t.find = color(chain, ["editor.findMatchHighlightBackground", "editor.findMatchBackground"], base) ?? mix(base, 0xe0b030, 0.4)
+    t.accent = color(chain, ["activityBarBadge.background", "button.background", "statusBar.background", "focusBorder"], base) ?? t.accent
+    t.on_accent = if lum(t.accent) > 1300 { 0x101418 } else { 0xffffff }
+    let i: u64 = 0
+    for k in ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"] {
+        t.ansi[i] = color(chain, ["terminal.ansi$k"], base) ?? t.ansi[i]
+        t.ansi[i + 8] = color(chain, ["terminal.ansiBright$k"], base) ?? t.ansi[i + 8]
+        i += 1
+    }
+    let rules: Vec<Tinted> = []
+    let n = chain.len()
+    while n > 0 {
+        n -= 1
+        let .Some(list) = chain[n].get_view("tokenColors") else { continue }
+        for j in 0..list.len() {
+            let .Some(r) = list.at_view(j) else { continue }
+            let .Some(st) = r.get_view("settings") else { continue }
+            let .Some(c) = hex(js(st, "foreground"), base) else { continue }
+            let one = js(r, "scope")
+            let scopes = if one.is_empty() { jstrs(r, "scope") } else { std.text.split(one, ",") }
+            for s in scopes {
+                let s = s.trim()
+                // Los alcances con espacio solo aplican dentro de otro; se ignoran.
+                if !s.contains(" ") { rules.push(Tinted { scope: s, c }) }
+            }
+        }
+    }
+    for k in 0u8..13 {
+        let c = t.fg
+        for sc in words(wanted_scopes(k)) {
+            if paint_of(rules, sc) is .Some(x) {
+                c = x
+                break
+            }
+        }
+        t.tok[k.to_u64()] = c
+    }
+    t
+}
+/// El tema en uso se guarda completo, para pintar de una vez sin abrir extensiones.
+pub fn Theme.to_list(t: Theme) -> str {
+    let v: Vec<u32> = [if t.light { 1 } else { 0 }, t.bg, t.panel, t.line, t.fg, t.dim, t.accent, t.on_accent, t.sel, t.find, t.add, t.modi, t.del]
+    for x in t.tok { v.push(x) }
+    for x in t.ansi { v.push(x) }
+    let s = "["
+    for i in 0..v.len() { s.push(if i == 0 { "${v[i]}" } else { ", ${v[i]}" }) }
+    s.push("]")
+    s
+}
+pub fn theme_from_list(v: std.json.Value, name: str) -> Option<Theme> {
+    if v.len() != 42 || name.is_empty() { return .None }
+    let n: Vec<u32> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return .None }
+        n.push(umin(x.as_u64()?, 0xffffff).to_u32())
+    }
+    .Some(Theme {
+        name: name.clone(), light: n[0] == 1, bg: n[1], panel: n[2], line: n[3], fg: n[4], dim: n[5], accent: n[6], on_accent: n[7],
+        sel: n[8], find: n[9], add: n[10], modi: n[11], del: n[12], tok: n[13..26].to_vec(), ansi: n[26..42].to_vec(),
+    })
+}
+
+test "tema de VS Code con comentarios e include" {
+    let base = r##"{"tokenColors":[{"scope":"string","settings":{"foreground":"#00ff00"}}]}"##
+    let src = r##"{ // hola
+      "type":"dark","include":"./b.json",
+      "colors":{"editor.background":"#101010","editor.selectionBackground":"#ffffff80",},
+      "tokenColors":[{"scope":["comment, keyword","entity.name.function"],"settings":{"foreground":"#f00"}},],
+    }"##
+    let t = theme_from("X", [jsonc(src) ?? .Null, jsonc(base) ?? .Null], false)
+    assert t.bg == 0x101010
+    assert t.sel == 0x888888
+    assert t.tok[T_STR.to_u64()] == 0x00ff00
+    assert t.tok[T_FUNC.to_u64()] == 0xff0000
+    let j = std.json.Value.parse(t.to_list()) ?? .Null
+    assert theme_from_list(j, "X") is .Some(u) && u == t
+}

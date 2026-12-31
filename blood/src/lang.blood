@@ -1,0 +1,653 @@
+/// Lenguajes y coloreado. Cada línea se colorea sola a partir de un estado
+/// pequeño, así que abrir un archivo no obliga a recorrerlo entero.
+namespace txb
+
+pub const T_TEXT: u8 = 0
+pub const T_KW: u8 = 1
+pub const T_TYPE: u8 = 2
+pub const T_STR: u8 = 3
+pub const T_NUM: u8 = 4
+pub const T_COM: u8 = 5
+pub const T_FUNC: u8 = 6
+pub const T_CONST: u8 = 7
+pub const T_OP: u8 = 8
+pub const T_TAG: u8 = 9
+pub const T_ATTR: u8 = 10
+pub const T_HEAD: u8 = 11
+pub const T_VAR: u8 = 12
+pub const TOKS: u64 = 13
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Code, Markup, Css, Json, Conf, Markdown, Diff, Plain, Grammar }
+
+@derive(Copy, Eq, Show)
+pub struct Span { a: u64, b: u64, t: u8 }
+
+/// Bloque que puede ocupar varias líneas: un comentario o una cadena larga.
+pub struct Multi { open: str, close: str, t: u8 }
+pub struct Lang {
+    id: str,
+    name: str,
+    mode: Mode = .Code,
+    files: Vec<str> = [],
+    line: Vec<str> = [],
+    open: str = "",
+    close: str = "",
+    quotes: str = "",
+    multi: Vec<Multi> = [],
+    kw: Map<str, u8> = Map.new(),
+    nocase: bool = false,
+    scope: str = "",
+}
+/// Todos los lenguajes conocidos, y el motor de gramáticas de VS Code.
+pub struct Hl { langs: Vec<Lang>, css: u64, js: u64, own: u64, tm: Tm }
+
+priv fn mode_of(s: str) -> Mode {
+    match s {
+        "Markup" => .Markup,
+        "Css" => .Css,
+        "Json" => .Json,
+        "Conf" => .Conf,
+        "Markdown" => .Markdown,
+        "Diff" => .Diff,
+        "Plain" => .Plain,
+        _ => .Code,
+    }
+}
+pub fn words(s: str) -> Vec<str> { std.text.split_whitespace(s) }
+pub fn Hl.new() -> Hl {
+    let langs: Vec<Lang> = []
+    let css: u64 = 0
+    let js: u64 = 0
+    for row in specs() {
+        let f = std.text.split(row, "\t")
+        if f[0] == "css" { css = langs.len() }
+        if f[0] == "javascript" { js = langs.len() }
+        let block = words(f[5])
+        let more = words(f[7])
+        let multi: Vec<Multi> = []
+        if block.len() == 2 { multi.push(Multi { open: block[0].clone(), close: block[1].clone(), t: T_COM }) }
+        let i: u64 = 0
+        while i + 1 < more.len() {
+            multi.push(Multi { open: more[i].clone(), close: more[i + 1].clone(), t: T_STR })
+            i += 2
+        }
+        let kw: Map<str, u8> = Map.new()
+        for w in move words(f[8]) { kw.insert(w, T_KW) }
+        for w in move words(f[9]) { kw.insert(w, T_TYPE) }
+        for w in move words(f[10]) { kw.insert(w, T_CONST) }
+        langs.push(Lang {
+            id: f[0].clone(),
+            name: f[1].clone(),
+            mode: mode_of(f[2]),
+            files: words(f[3]),
+            line: words(f[4]),
+            open: if block.len() == 2 { block[0].clone() } else { "" },
+            close: if block.len() == 2 { block[1].clone() } else { "" },
+            quotes: f[6].clone(),
+            multi,
+            kw,
+            nocase: f[0] == "sql" || f[0] == "st",
+        })
+    }
+    let own = langs.len()
+    Hl { langs, css, js, own, tm: Tm.new() }
+}
+priv fn Hl.by_id(h: Hl, id: str) -> Option<u64> {
+    let id = match id {
+        "js" | "jsx" | "node" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "py" => "python",
+        "rs" => "rust",
+        "sh" | "bash" | "shell" | "zsh" | "console" => "shellscript",
+        "yml" => "yaml",
+        "c++" => "cpp",
+        "md" => "markdown",
+        _ => id.clone(),
+    }
+    for i in 0..h.own { if h.langs[i].id == id { return .Some(i) } }
+    .None
+}
+/// Lenguaje de un archivo, por su nombre o por su primera línea.
+pub fn Hl.for_file(h: Hl, path: str, first: str) -> u64 {
+    let name = name_of(path)
+    let full = "=$name"
+    let ext = if name.contains(".") { std.text.lower(cut_after(name, ".")) } else { "" }
+    // Los que trae una extensión se miran primero.
+    let i = h.langs.len()
+    while i > h.own {
+        i -= 1
+        if (h.langs[i].files.any { f => f == full || (!ext.is_empty() && f == ext) }) { return i }
+    }
+    for i in 0..h.own { if (h.langs[i].files.any { f => f == full }) { return i } }
+    if !ext.is_empty() {
+        for i in 0..h.own { if (h.langs[i].files.any { f => f == ext }) { return i } }
+    }
+    if name.starts_with(".env") { return h.by_id("ini") ?? 0 }
+    if first.starts_with("#!") {
+        for x in ["python", "node", "ruby", "lua", "php", "sh"] { if first.contains(x) { return h.by_id(x) ?? 0 } }
+    }
+    0
+}
+
+/// Colorea una línea. `st` es el estado que dejó la anterior.
+pub fn Hl.line(mut h: Hl, lang: u64, s: str, st: u32, mut out: Vec<Span>) -> u32 {
+    if s.len() > 20_000 { return st }
+    let mode = h.langs[lang].mode
+    match mode {
+        .Plain => 0,
+        .Grammar => {
+            let scope = h.langs[lang].scope.clone()
+            h.tm.line(scope, s, st, mut out)
+        }
+        .Code | .Json => scan(h.langs[lang], s, 0, st, mut out),
+        .Conf => conf(h.langs[lang], s, st, mut out),
+        .Css => css(h.langs[lang], s, 0, st, mut out),
+        .Markup => markup(h, s, st, mut out),
+        .Markdown => markdown(mut h, s, st, mut out),
+        .Diff => {
+            let t = match ch(s, 0) { 43 => T_STR, 45 => T_TAG, 64 => T_FUNC, 100 | 105 => T_KW, _ => T_TEXT }
+            out.push(Span { a: 0, b: s.len(), t })
+            0
+        }
+    }
+}
+priv fn put(mut out: Vec<Span>, a: u64, b: u64, t: u8) { if b > a { out.push(Span { a, b, t }) } }
+/// Fin de una cadena que empieza en `i` con la comilla `q`.
+priv fn string_end(s: str, i: u64, q: u32) -> u64 {
+    let j = i + clen(s, i)
+    while j < s.len() {
+        let c = ch(s, j)
+        j += clen(s, j)
+        if c == 92 {
+            if j < s.len() { j += clen(s, j) }
+        } else if c == q { return j }
+    }
+    s.len()
+}
+priv fn word_end(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len() && is_word(ch(s, j)) { j += clen(s, j) }
+    j
+}
+priv fn has_char(s: str, c: u32) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if ch(s, i) == c { return true }
+        i += clen(s, i)
+    }
+    false
+}
+/// Dónde termina un bloque. Más allá del final si no se cierra en esta línea.
+priv fn find_close(s: str, from: u64, close: str, t: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        if t == T_STR && s.byte(i) == 92 {
+            i += 1
+            if i < s.len() { i += clen(s, i) }
+            continue
+        }
+        if at(s, i, close) { return i + close.len() }
+        i += clen(s, i)
+    }
+    s.len() + 1
+}
+priv fn dollar(id: str) -> bool { id == "shellscript" || id == "php" || id == "makefile" || id == "dockerfile" || id == "cmake" }
+priv fn scan(l: Lang, s: str, from: u64, st: u32, mut out: Vec<Span>) -> u32 {
+    let i = from
+    if st > 0 {
+        let k = st.to_u64() - 1
+        if k >= l.multi.len() { return 0 }
+        let e = find_close(s, i, l.multi[k].close, l.multi[k].t)
+        if e > s.len() {
+            put(mut out, i, s.len(), l.multi[k].t)
+            return st
+        }
+        put(mut out, i, e, l.multi[k].t)
+        i = e
+    }
+    let is_conf = l.mode == .Conf
+    let is_rust = l.id == "rust"
+    let sharp = l.id == "shellscript" || l.id == "yaml"
+    while i < s.len() {
+        let c = ch(s, i)
+        if is_space(c) {
+            i += clen(s, i)
+            continue
+        }
+        let jumped = false
+        for n in 0..l.multi.len() {
+            if at(s, i, l.multi[n].open) {
+                let e = find_close(s, i + l.multi[n].open.len(), l.multi[n].close, l.multi[n].t)
+                if e > s.len() {
+                    put(mut out, i, s.len(), l.multi[n].t)
+                    return n.to_u32() + 1
+                }
+                put(mut out, i, e, l.multi[n].t)
+                i = e
+                jumped = true
+                break
+            }
+        }
+        if jumped { continue }
+        for m in l.line {
+            // En shell y YAML, "#" solo comenta si va precedido de espacio.
+            if at(s, i, m) && (!(sharp || is_conf) || i == 0 || is_space(before(s, i)) || before(s, i) == 59) {
+                if is_rust || m != "#" || !at(s, i, "#[") || l.id != "php" {
+                    put(mut out, i, s.len(), T_COM)
+                    return 0
+                }
+            }
+        }
+        // En Rust, 'a es un tiempo de vida y 'a' es un carácter.
+        if is_rust && c == 39 {
+            let j = i + 1
+            let e = if at(s, j, "\\") { string_end(s, i, 39) } else {
+                let k = j + clen(s, j)
+                if at(s, k, "'") { k + 1 } else { 0 }
+            }
+            if e > 0 {
+                put(mut out, i, e, T_STR)
+                i = e
+            } else {
+                let w = umax(word_end(s, j), j)
+                put(mut out, i, w, T_ATTR)
+                i = w
+            }
+            continue
+        }
+        if has_char(l.quotes, c) {
+            let e = string_end(s, i, c)
+            let key = l.mode == .Json && ch(s, e + lead(s[e..s.len()])) == 58
+            put(mut out, i, e, if key { T_ATTR } else { T_STR })
+            i = e
+            continue
+        }
+        if is_digit(c) {
+            let e = i
+            while e < s.len() && (is_digit(ch(s, e)) || (s.byte(e) < 128 && is_word(ch(s, e))) || s.byte(e) == 46) {
+                // "0..10" son dos números, no uno.
+                if at(s, e, "..") { break }
+                e += 1
+            }
+            put(mut out, i, e, T_NUM)
+            i = e
+            continue
+        }
+        if c == 36 && dollar(l.id) {
+            let e = if at(s, i, "$${") { umin(seek(s, i, "}") + 1, s.len()) } else { word_end(s, i + 1) }
+            put(mut out, i, umax(e, i + 1), T_VAR)
+            i = umax(e, i + 1)
+            continue
+        }
+        if c == 64 || (is_rust && at(s, i, "#[")) {
+            let e = if c == 64 { word_end(s, i + 1) } else { umin(seek(s, i, "]") + 1, s.len()) }
+            put(mut out, i, umax(e, i + 1), T_ATTR)
+            i = umax(e, i + 1)
+            continue
+        }
+        if is_alpha(c) || c == 95 || (c == 46 && l.id == "makefile") {
+            let e = word_end(s, i + clen(s, i))
+            let w = s[i..e]
+            let k: u8 = if l.nocase { l.kw.get_cloned_str(std.text.lower(w)) ?? 255u8 } else { l.kw.get_cloned_str(w) ?? 255u8 }
+            let field = i > 0 && s.byte(i - 1) == 46 && !(i > 1 && s.byte(i - 2) == 46)
+            let t = if k != 255 && !field { k } else if is_conf { T_TEXT } else if at(s, e, "(") || (is_rust && at(s, e, "!") && !at(s, e, "!=")) { T_FUNC } else if is_upper(c) && w.len() > 1 && all_caps(w) { T_CONST } else if is_upper(c) && l.mode == .Code { T_TYPE } else if field { T_VAR } else { T_TEXT }
+            put(mut out, i, e, t)
+            i = e
+            continue
+        }
+        let e = i + clen(s, i)
+        if c < 128 && !has_char("()[]{},;.", c) { put(mut out, i, e, T_OP) }
+        i = e
+    }
+    0
+}
+priv fn all_caps(w: str) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        let c = ch(w, i)
+        if !(is_upper(c) || c == 95 || is_digit(c)) { return false }
+        i += clen(w, i)
+    }
+    true
+}
+priv fn conf(l: Lang, s: str, st: u32, mut out: Vec<Span>) -> u32 {
+    let n = lead(s)
+    let yaml = l.id == "yaml"
+    if at(s, n, "[") && !yaml {
+        let e = (std.text.rfind(s, "]") ?? (s.len() - 1)) + 1
+        put(mut out, n, e, T_HEAD)
+        return scan(l, s, e, 0, mut out)
+    }
+    for m in l.line {
+        if at(s, n, m) {
+            put(mut out, n, s.len(), T_COM)
+            return 0
+        }
+    }
+    let from: u64 = 0
+    let p = if yaml {
+        let q = seek(s, 0, ": ")
+        let e = s.trim_end_view().len()
+        if q == s.len() && e > 0 && s.byte(e - 1) == 58 { e - 1 } else { q }
+    } else { seek(s, 0, "=") }
+    if p < s.len() {
+        let dash = if at(s, n, "- ") { n + 2 } else { n }
+        if dash <= p && seek(s, dash, " #") >= p {
+            put(mut out, dash, p, T_ATTR)
+            put(mut out, p, p + 1, T_OP)
+            from = p + 1
+        }
+    }
+    scan(l, s, from, st, mut out)
+}
+priv fn ident(s: str, i: u64) -> u64 {
+    let j = i
+    while j < s.len() && (is_word(ch(s, j)) || ch(s, j) == 45) { j += clen(s, j) }
+    j
+}
+priv fn css(l: Lang, s: str, from: u64, st: u32, mut out: Vec<Span>) -> u32 {
+    // bit 0: dentro de un comentario; el resto: profundidad de llaves.
+    let depth = st >> 1
+    let i = from
+    if st & 1 == 1 {
+        let p = seek(s, i, "*/")
+        if p >= s.len() {
+            put(mut out, i, s.len(), T_COM)
+            return st
+        }
+        put(mut out, i, p + 2, T_COM)
+        i = p + 2
+    }
+    let value = false
+    while i < s.len() {
+        let c = ch(s, i)
+        if at(s, i, "/*") {
+            let p = seek(s, i + 2, "*/")
+            if p >= s.len() {
+                put(mut out, i, s.len(), T_COM)
+                return (depth << 1) | 1
+            }
+            put(mut out, i, p + 2, T_COM)
+            i = p + 2
+            continue
+        }
+        if at(s, i, "//") && !l.line.is_empty() {
+            put(mut out, i, s.len(), T_COM)
+            break
+        }
+        if c == 123 {
+            depth += 1
+            value = false
+        } else if c == 125 {
+            if depth > 0 { depth -= 1 }
+            value = false
+        } else if c == 59 {
+            value = false
+        } else if c == 58 && depth > 0 {
+            value = true
+        } else if c == 34 || c == 39 {
+            let e = string_end(s, i, c)
+            put(mut out, i, e, T_STR)
+            i = e
+            continue
+        } else if c == 64 {
+            let e = ident(s, i + 1)
+            put(mut out, i, e, T_KW)
+            i = e
+            continue
+        } else if (c == 35 || c == 46) && !value && i + 1 < s.len() {
+            let e = umax(ident(s, i + 1), i + 1)
+            put(mut out, i, e, T_TYPE)
+            i = e
+            continue
+        } else if c == 35 {
+            let e = ident(s, i + 1)
+            put(mut out, i, e, T_NUM)
+            i = e
+            continue
+        } else if is_digit(c) {
+            let e = i
+            while e < s.len() && (is_word(ch(s, e)) || s.byte(e) == 46 || s.byte(e) == 37) { e += clen(s, e) }
+            put(mut out, i, e, T_NUM)
+            i = e
+            continue
+        } else if is_word(c) || c == 45 {
+            let e = umax(ident(s, i), i + 1)
+            let next = ch(s, e + lead(s[e..s.len()]))
+            let t = if at(s, e, "(") { T_FUNC } else if at(s, i, "--") { T_VAR } else if value { T_CONST } else if depth > 0 && next == 58 { T_ATTR } else { T_TAG }
+            put(mut out, i, e, t)
+            i = e
+            continue
+        }
+        i += clen(s, i)
+    }
+    depth << 1
+}
+// Estados de HTML: 0 texto, 1 comentario, 2 dentro de una etiqueta,
+// 3 y 4 etiqueta <script>/<style> abierta, 0x100+ JS dentro, 0x10000+ CSS dentro.
+priv fn markup(h: Hl, s: str, st0: u32, mut out: Vec<Span>) -> u32 {
+    let st = st0
+    let i: u64 = 0
+    while true {
+        if st >= 0x100 {
+            let is_css = st >= 0x10000
+            let stop = seek(s, i, if is_css { "</style" } else { "</script" })
+            let seg = s[0..stop]
+            let end = if is_css { css(h.langs[h.css], seg, i, st - 0x10000, mut out) + 0x10000 } else { scan(h.langs[h.js], seg, i, st - 0x100, mut out) + 0x100 }
+            if stop >= s.len() { return end }
+            i = stop
+            st = 0
+        }
+        if i >= s.len() { return st }
+        if st == 1 {
+            let p = seek(s, i, "-->")
+            if p >= s.len() {
+                put(mut out, i, s.len(), T_COM)
+                return 1
+            }
+            put(mut out, i, p + 3, T_COM)
+            i = p + 3
+            st = 0
+            continue
+        }
+        if st == 0 {
+            while i < s.len() && s.byte(i) != 60 && s.byte(i) != 38 { i += 1 }
+            if i >= s.len() { return 0 }
+            if s.byte(i) == 38 {
+                let e = seek(s, i, ";")
+                let e = if e < s.len() && e - i < 10 { e + 1 } else { i + 1 }
+                put(mut out, i, e, T_CONST)
+                i = e
+            } else if at(s, i, "<!--") {
+                st = 1
+            } else {
+                let e = i + 1
+                while e < s.len() && (is_word(ch(s, e)) || has_char("/!?-:.", ch(s, e))) { e += clen(s, e) }
+                put(mut out, i, e, if e == i + 1 { T_OP } else { T_TAG })
+                st = match s[i + 1..e] { "" => 0, "script" => 3, "style" => 4, _ => 2 }
+                i = e
+            }
+            continue
+        }
+        let c = ch(s, i)
+        if c == 62 {
+            put(mut out, i, i + 1, T_TAG)
+            st = match st { 3 => 0x100, 4 => 0x10000, _ => 0 }
+            i += 1
+        } else if c == 47 {
+            put(mut out, i, i + 1, T_TAG)
+            i += 1
+        } else if c == 34 || c == 39 {
+            let e = i + 1
+            while e < s.len() && ch(s, e) != c { e += clen(s, e) }
+            e = umin(e + 1, s.len())
+            put(mut out, i, e, T_STR)
+            i = e
+        } else if c == 61 {
+            put(mut out, i, i + 1, T_OP)
+            i += 1
+        } else if is_space(c) {
+            i += clen(s, i)
+        } else {
+            let e = i + clen(s, i)
+            while e < s.len() && !is_space(ch(s, e)) && !has_char("=>/\"'", ch(s, e)) { e += clen(s, e) }
+            put(mut out, i, e, T_ATTR)
+            i = e
+        }
+    }
+    st
+}
+// Estados de Markdown: 0 normal, 1 bloque de código sin lenguaje,
+// (lenguaje + 1) << 20 | estado interno para un bloque con lenguaje.
+priv fn markdown(mut h: Hl, s: str, st: u32, mut out: Vec<Span>) -> u32 {
+    let n = lead(s)
+    if at(s, n, "```") || at(s, n, "~~~") {
+        put(mut out, 0, s.len(), T_COM)
+        if st != 0 { return 0 }
+        let e = n + 3
+        while e < s.len() && !has_char(" ,{", ch(s, e)) { e += clen(s, e) }
+        let id = std.text.lower(s[n + 3..e])
+        let i = h.by_id(id) ?? 0
+        if i == 0 || h.langs[i].mode == .Markdown || h.langs[i].mode == .Markup { return 1 }
+        return (i.to_u32() + 1) << 20
+    }
+    if st == 1 {
+        put(mut out, 0, s.len(), T_STR)
+        return 1
+    }
+    if st > 1 {
+        let k = st >> 20
+        let e = h.line(k.to_u64() - 1, s, st & 0xfffff, mut out)
+        return (k << 20) | (e & 0xfffff)
+    }
+    if at(s, n, "#") {
+        put(mut out, n, s.len(), T_HEAD)
+        return 0
+    }
+    if at(s, n, ">") {
+        put(mut out, n, s.len(), T_COM)
+        return 0
+    }
+    let i = n
+    if at(s, n, "- ") || at(s, n, "* ") || at(s, n, "+ ") {
+        put(mut out, n, n + 1, T_KW)
+        i = n + 2
+    } else {
+        let d = n
+        while d < s.len() && is_digit(ch(s, d)) { d += 1 }
+        if d > n && at(s, d, ". ") {
+            put(mut out, n, d + 1, T_KW)
+            i = d + 2
+        }
+    }
+    while i < s.len() {
+        let hit = false
+        for k in 0u64..4 {
+            let d = match k { 0 => "`", 1 => "**", 2 => "__", _ => "*" }
+            if at(s, i, d) {
+                let p = seek(s, i + d.len(), d)
+                if p < s.len() && p > i + d.len() {
+                    put(mut out, i, p + d.len(), match k { 0 => T_STR, 1 | 2 => T_TYPE, _ => T_ATTR })
+                    i = p + d.len()
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit { continue }
+        if at(s, i, "[") {
+            let m = seek(s, i, "](")
+            let e = seek(s, m, ")")
+            if e < s.len() {
+                put(mut out, i, m + 1, T_FUNC)
+                put(mut out, m + 1, e + 1, T_COM)
+                i = e + 1
+                continue
+            }
+        }
+        i += clen(s, i)
+    }
+    0
+}
+priv fn is_def(w: str) -> bool {
+    match w {
+        "fn" | "func" | "function" | "def" | "class" | "struct" | "enum" | "trait" | "interface" | "impl" | "type" | "module" | "mod" | "fun" | "function_block" | "program" | "service" | "layer" => true,
+        _ => false,
+    }
+}
+/// Nombre definido en esta línea (función, clase, título), para el buscador de símbolos.
+pub fn symbol(l: Lang, s: str, sp: Vec<Span>) -> Option<str> {
+    if l.mode == .Markdown {
+        if !sp.is_empty() && sp[0].t == T_HEAD { return .Some(s[sp[0].a..sp[0].b].clone()) }
+        return .None
+    }
+    for i in 0..sp.len() {
+        if sp[i].t == T_KW && is_def(std.text.lower(s[sp[i].a..sp[i].b])) {
+            for j in i + 1..sp.len() {
+                let t = sp[j].t
+                if t == T_FUNC || t == T_TYPE || t == T_TEXT || t == T_CONST {
+                    let a = s[sp[i].a..sp[i].b].clone()
+                    let b = s[sp[j].a..sp[j].b].clone()
+                    // En Blood los métodos se llaman "Tipo.nombre".
+                    if at(s, sp[j].b, ".") && j + 1 < sp.len() { b.push("."); b.push(s[sp[j + 1].a..sp[j + 1].b]) }
+                    return .Some("$a $b")
+                }
+            }
+            return .None
+        }
+    }
+    let c_like = l.id == "c" || l.id == "cpp" || l.id == "arduino" || l.id == "java" || l.id == "csharp"
+    if c_like && s.trim_end_view().ends_with("{") && lead(s) == 0 && !s.starts_with("}") {
+        for x in sp { if x.t == T_FUNC { return .Some(s[x.a..x.b].clone()) } }
+    }
+    .None
+}
+
+priv fn toks(file: str, src: str) -> Vec<(str, u8)> {
+    let h = Hl.new()
+    let l = h.for_file(file, "")
+    let out: Vec<(str, u8)> = []
+    let st: u32 = 0
+    for s in std.text.split(src, "\n") {
+        let sp: Vec<Span> = []
+        st = h.line(l, s, st, mut sp)
+        let last: u64 = 0
+        for x in sp {
+            assert x.a >= last && x.b >= x.a && x.b <= s.len()
+            last = x.b
+            out.push((s[x.a..x.b].clone(), x.t))
+        }
+    }
+    out
+}
+priv fn has(v: Vec<(str, u8)>, s: str, t: u8) -> bool { v.any { x => x.0 == s && x.1 == t } }
+
+test "rust y comentarios de varias lineas" {
+    let v = toks("a.rs", "fn a<'x>(c: char) { 'y'; vec![0..10] } /* uno\ndos */ let")
+    assert has(v, "fn", T_KW)
+    assert has(v, "vec", T_FUNC)
+    assert has(v, "'x", T_ATTR)
+    assert has(v, "'y'", T_STR)
+    assert has(v, "0", T_NUM)
+    assert has(v, "dos */", T_COM)
+    assert has(v, "let", T_KW)
+}
+test "html con script y estilo" {
+    let v = toks("a.html", "<p class=\"x\">hola</p><script>\nconst a = 1;\n</script>\n<style>\n.b { color: red; }\n</style>")
+    assert has(v, "class", T_ATTR)
+    assert has(v, "const", T_KW)
+    assert has(v, ".b", T_TYPE)
+    assert has(v, "color", T_ATTR)
+    assert has(v, "red", T_CONST)
+}
+test "markdown con bloque de python y yaml" {
+    let v = toks("a.md", "# Hola\n- uno `dos`\n```python\ndef f(): pass\n```\n[x](y)")
+    assert has(v, "# Hola", T_HEAD)
+    assert has(v, "def", T_KW)
+    assert has(v, "`dos`", T_STR)
+    assert has(v, "[x]", T_FUNC)
+    let y = toks("a.yaml", "nombre: \"tx\" # algo\nlista:")
+    assert has(y, "nombre", T_ATTR) && has(y, "# algo", T_COM) && has(y, "lista", T_ATTR)
+    assert has(toks("a.json", "{\"a\": \"b\"}"), "\"a\"", T_ATTR)
+}

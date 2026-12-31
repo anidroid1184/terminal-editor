@@ -1,0 +1,458 @@
+/// Coloreado con gramáticas TextMate, las mismas que traen las extensiones de
+/// VS Code. Se usa para los lenguajes que el editor no conoce de fábrica.
+namespace txb
+
+/// Qué grupo de la expresión se pinta, y de qué.
+@derive(Copy)
+pub struct Cap { g: u64, t: u8 }
+priv struct Re { src: str, m: Option<regex.PcreMatcher> = .None, tried: bool = false }
+
+const GROUP: u8 = 0
+const MATCH: u8 = 1
+const BLOCK: u8 = 2
+priv struct Rule {
+    kind: u8 = GROUP,
+    re: u64 = 0,
+    close: str = "",
+    /// Regla "while": sigue abierta mientras cada línea cumpla su condición.
+    keep: bool = false,
+    tok: u8 = T_TEXT,
+    inner: u8 = T_TEXT,
+    caps: Vec<Cap> = [],
+    ends: Vec<Cap> = [],
+    kids: Vec<u64> = [],
+    last: bool = false,
+}
+/// Un bloque abierto: su regla y la expresión que lo cierra.
+@derive(Copy, Eq)
+priv struct Frame { r: u64, c: u64 }
+
+pub struct Tm {
+    rules: Vec<Rule> = [],
+    flat: Vec<Option<Vec<u64>>> = [],
+    /// "alcance#nombre" ya reservado.
+    names: Map<str, u64> = Map.new(),
+    /// Alcances que alguna gramática pide y todavía no se han leído.
+    wanted: Vec<str> = [],
+    seen: Vec<str> = [],
+    res: Vec<Re> = [],
+    re_ids: Map<str, u64> = Map.new(),
+    states: Vec<Vec<Frame>> = [],
+    ids: Map<str, u32> = Map.new(),
+}
+pub fn Tm.new() -> Tm { Tm {} }
+
+/// Traduce un alcance de TextMate al tipo de token del editor.
+pub fn tok_of(name: str) -> u8 {
+    let ws = words(name)
+    let i = ws.len()
+    // Un nombre puede traer varios alcances; manda el último que signifique algo.
+    while i > 0 {
+        i -= 1
+        let t = tok_one(ws[i])
+        if t != T_TEXT { return t }
+    }
+    T_TEXT
+}
+priv fn scoped(s: str, p: str) -> bool { s.starts_with(p) && (s.len() == p.len() || s.byte(p.len()) == 46) }
+priv fn tok_one(s: str) -> u8 {
+    if scoped(s, "comment") || scoped(s, "punctuation.definition.comment") { return T_COM }
+    if scoped(s, "string") || scoped(s, "punctuation.definition.string") || scoped(s, "constant.character") || scoped(s, "markup.inline.raw") { return T_STR }
+    if scoped(s, "constant.numeric") { return T_NUM }
+    if scoped(s, "constant") || scoped(s, "support.constant") || scoped(s, "variable.language") { return T_CONST }
+    if scoped(s, "keyword.operator") {
+        let word = scoped(s, "keyword.operator.new") || scoped(s, "keyword.operator.expression") || scoped(s, "keyword.operator.word") || scoped(s, "keyword.operator.logical")
+        return if word { T_KW } else { T_OP }
+    }
+    if scoped(s, "keyword") || scoped(s, "storage") { return T_KW }
+    if scoped(s, "entity.name.function") || scoped(s, "support.function") || scoped(s, "entity.name.command") { return T_FUNC }
+    if scoped(s, "entity.name.tag") || scoped(s, "punctuation.definition.tag") { return T_TAG }
+    if scoped(s, "entity.name.section") || scoped(s, "markup.heading") { return T_HEAD }
+    if scoped(s, "entity.name") || scoped(s, "support.type") && !scoped(s, "support.type.property-name") || scoped(s, "support.class") || scoped(s, "entity.other.inherited-class") { return T_TYPE }
+    if scoped(s, "entity.other.attribute-name") || scoped(s, "support.type.property-name") || scoped(s, "meta.decorator") || scoped(s, "meta.annotation") { return T_ATTR }
+    if scoped(s, "variable") { return T_VAR }
+    T_TEXT
+}
+
+// ---- lectura de JSON ----
+/// Texto de un campo, o "" si no está.
+pub fn js(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+pub fn jhas(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+pub fn jstrs(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) {
+        for i in 0..x.len() {
+            if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { out.push(s) } }
+        }
+    }
+    out
+}
+priv fn truthy(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { (x.as_bool() ?? false) || (x.as_i64() ?? 0) == 1 } else { false }
+}
+priv fn caps_of(v: std.json.Value, key: str) -> Option<Vec<Cap>> {
+    let .Some(o) = v.get_view(key) else { return .None }
+    let out: Vec<Cap> = []
+    // Los grupos van por número; más de 40 no se ven en la práctica.
+    for g in 0u64..40 {
+        if o.get_view("$g") is .Some(x) {
+            let t = tok_of(js(x, "name"))
+            if t != T_TEXT { out.push(Cap { g, t }) }
+        }
+    }
+    .Some(out)
+}
+
+// ---- gramática a reglas ----
+priv fn Tm.re(mut t: Tm, src: str) -> u64 {
+    if t.re_ids.get_cloned_str(src) is .Some(i) { return i }
+    t.res.push(Re { src: src.clone() })
+    let i = t.res.len() - 1
+    t.re_ids.insert(src.clone(), i)
+    i
+}
+/// Oniguruma y PCRE se parecen mucho; aquí se traduce lo que cambia.
+priv fn onig(s: str) -> str {
+    if !s.contains("\\h") && !s.contains("\\H") { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    let class: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 104 {
+                out.push(if class > 0 { "0-9a-fA-F" } else { "[0-9a-fA-F]" })
+            } else if n == 72 && class == 0 {
+                out.push("[^0-9a-fA-F]")
+            } else {
+                out.push(s[i..i + 1 + clen(s, i + 1)])
+            }
+            i += 1 + clen(s, i + 1)
+            continue
+        }
+        if c == 91 { class += 1 }
+        if c == 93 && class > 0 { class -= 1 }
+        out.push(s[i..i + clen(s, i)])
+        i += clen(s, i)
+    }
+    out
+}
+priv fn Tm.ready(mut t: Tm, i: u64) {
+    if t.res[i].tried { return }
+    t.res[i].tried = true
+    // Una expresión que no se entiende se ignora; el resto sigue coloreando.
+    let src = onig(t.res[i].src)
+    t.res[i].m = (try regex.compile_pcre_with(src, regex.PcreOptions { multi_line: true })).ok()
+}
+priv fn Tm.push(mut t: Tm, move r: Rule) -> u64 {
+    t.rules.push(r)
+    t.flat.push(.None)
+    t.rules.len() - 1
+}
+priv fn Tm.named(mut t: Tm, scope: str, name: str) -> u64 {
+    let key = "$scope#$name"
+    if t.names.get_cloned_str(key) is .Some(i) { return i }
+    // Se reserva antes de compilar: las reglas pueden incluirse a sí mismas.
+    let i = t.push(Rule {})
+    t.names.insert(key, i)
+    if !(t.seen.any { s => s == scope }) && !(t.wanted.any { s => s == scope }) { t.wanted.push(scope.clone()) }
+    i
+}
+pub fn Tm.has(t: Tm, scope: str) -> bool { t.seen.any { s => s == scope } }
+/// Compila una gramática ya leída. Lo que pida de otras queda en `wanted`.
+pub fn Tm.load(mut t: Tm, scope: str, g: std.json.Value) {
+    if t.has(scope) { return }
+    t.seen.push(scope.clone())
+    t.wanted.retain { s => s != scope }
+    let root = t.named(scope, "")
+    t.rules[root].kids = t.list(scope, g, 0)
+    if g.get_view("repository") is .Some(repo) {
+        if repo is .Object { keys, .. } {
+            for k in 0..keys.len() {
+                if repo.get_view(keys[k]) is .Some(p) {
+                    let i = t.named(scope, keys[k])
+                    t.rules[i] = t.rule(scope, p, 0)
+                }
+            }
+        }
+    }
+    for i in 0..t.flat.len() { t.flat[i] = .None }
+}
+priv fn Tm.include(mut t: Tm, scope: str, inc: str) -> u64 {
+    if inc.starts_with("$$") { return t.named(scope, "") }
+    let i = seek(inc, 0, "#")
+    if i >= inc.len() { return t.named(inc, "") }
+    let name = tail(inc, i + 1)
+    if i == 0 { t.named(scope, name) } else { t.named(inc[0..i].clone(), name) }
+}
+/// Reglas de "patterns".
+priv fn Tm.list(mut t: Tm, scope: str, v: std.json.Value, depth: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(ps) = v.get_view("patterns") else { return out }
+    if depth > 60 { return out }
+    for i in 0..ps.len() {
+        let .Some(p) = ps.at_view(i) else { continue }
+        let inc = js(p, "include")
+        if !inc.is_empty() {
+            out.push(t.include(scope, inc))
+        } else if !truthy(p, "disabled") {
+            let r = t.rule(scope, p, depth + 1)
+            out.push(t.push(r))
+        }
+    }
+    out
+}
+priv fn Tm.rule(mut t: Tm, scope: str, p: std.json.Value, depth: u64) -> Rule {
+    let tok = tok_of(js(p, "name"))
+    let m = js(p, "match")
+    if !m.is_empty() {
+        return Rule { kind: MATCH, re: t.re(m), tok, caps: caps_of(p, "captures") ?? [] }
+    }
+    let b = js(p, "begin")
+    let keep = !jhas(p, "end")
+    let close = if keep { js(p, "while") } else { js(p, "end") }
+    if b.is_empty() || (keep && close.is_empty()) {
+        let inc = js(p, "include")
+        if !inc.is_empty() { return Rule { kids: [t.include(scope, inc)] } }
+        return Rule { kids: t.list(scope, p, depth) }
+    }
+    let own = tok_of(js(p, "contentName"))
+    Rule {
+        kind: BLOCK,
+        re: t.re(b),
+        close,
+        keep,
+        tok,
+        inner: if own == T_TEXT { tok } else { own },
+        caps: caps_of(p, "beginCaptures") ?? caps_of(p, "captures") ?? [],
+        ends: caps_of(p, if keep { "whileCaptures" } else { "endCaptures" }) ?? caps_of(p, "captures") ?? [],
+        kids: t.list(scope, p, depth),
+        last: truthy(p, "applyEndPatternLast"),
+    }
+}
+/// Reglas que pueden empezar dentro de otra, con los grupos ya abiertos.
+priv fn Tm.open(mut t: Tm, id: u64) {
+    if t.flat[id].is_some() { return }
+    let out: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(t.rules.len(), false)
+    let todo = t.rules[id].kids.clone()
+    todo.reverse()
+    while todo.try_pop() is .Some(i) {
+        if seen[i] { continue }
+        seen[i] = true
+        if t.rules[i].kind == GROUP {
+            let j = t.rules[i].kids.len()
+            while j > 0 {
+                j -= 1
+                todo.push(t.rules[i].kids[j])
+            }
+        } else {
+            t.ready(t.rules[i].re)
+            out.push(i)
+        }
+    }
+    t.flat[id] = .Some(out)
+}
+
+// ---- una línea ----
+
+priv fn paint_range(mut p: Vec<u8>, a: u64, b: u64, t: u8) {
+    if t == T_TEXT { return }
+    for i in a..b { p[i] = t }
+}
+priv fn stamp(mut p: Vec<u8>, m: Vec<Option<regex.Span>>, tok: u8, caps: Vec<Cap>) {
+    if m[0] is .Some(w) { paint_range(mut p, w.lo, w.hi, tok) }
+    for c in caps {
+        if c.g < m.len() { if m[c.g] is .Some(g) { paint_range(mut p, g.lo, g.hi, c.t) } }
+    }
+}
+priv fn Tm.find(t: Tm, re: u64, s: str, pos: u64) -> Option<u64> {
+    match t.res[re].m {
+        .Some(m) => if m.find_at(s, pos) is .Some(x) { .Some(x.lo) } else { .None },
+        .None => .None,
+    }
+}
+priv fn Tm.caps(t: Tm, re: u64, s: str, pos: u64) -> Vec<Option<regex.Span>> {
+    match t.res[re].m {
+        .Some(m) => m.captures_at(s, pos) ?? [],
+        .None => [],
+    }
+}
+priv fn whole(m: Vec<Option<regex.Span>>) -> regex.Span {
+    if m.is_empty() { return regex.Span { lo: 0, hi: 0 } }
+    m[0] ?? regex.Span { lo: 0, hi: 0 }
+}
+priv fn Tm.id(mut t: Tm, st: Vec<Frame>) -> u32 {
+    if st.is_empty() { return 0 }
+    let key = ""
+    for f in st { key.push("${f.r},${f.c};") }
+    if t.ids.get_cloned_str(key) is .Some(i) { return i }
+    t.states.push(st.clone())
+    let i = t.states.len().to_u32()
+    t.ids.insert(key, i)
+    i
+}
+/// Colorea una línea. `st` es el estado que dejó la anterior.
+pub fn Tm.line(mut t: Tm, scope: str, s: str, st: u32, mut out: Vec<Span>) -> u32 {
+    if s.len() > 3000 { return st }
+    let root = t.named(scope, "")
+    let stack: Vec<Frame> = if st == 0 { [] } else { t.states[st.to_u64() - 1].clone() }
+    let text = "$s\n"
+    let paint: Vec<u8> = Vec.filled(text.len(), T_TEXT)
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i < stack.len() {
+        let f = stack[i]
+        if t.rules[f.r].keep {
+            let m = t.caps(f.c, text, pos)
+            if m.is_empty() || whole(m).lo != pos {
+                stack.truncate(i)
+                break
+            }
+            stamp(mut paint, m, t.rules[f.r].inner, t.rules[f.r].ends)
+            pos = whole(m).hi
+        }
+        i += 1
+    }
+    // Una regla que no aparece desde aquí tampoco aparecerá más adelante.
+    // 0: sin mirar. 1: no está. n: está en n - 2.
+    let memo: Vec<u64> = Vec.filled(t.rules.len(), 0)
+    let steps: u64 = 0
+    while pos < text.len() && steps < 4 * text.len() + 50 {
+        steps += 1
+        let n = stack.len()
+        let top = if n > 0 { stack[n - 1] } else { Frame { r: root, c: 0 } }
+        t.open(top.r)
+        let inner = if n > 0 { t.rules[top.r].inner } else { T_TEXT }
+        let closes = n > 0 && !t.rules[top.r].keep
+        let end_last = closes && t.rules[top.r].last
+        let who: Option<u64> = .None
+        let best = text.len() + 1
+        if closes { best = t.find(top.c, text, pos) ?? best }
+        let kids = t.flat[top.r].clone() ?? []
+        for k in kids {
+            if memo[k] == 1 { continue }
+            if memo[k] < pos + 2 {
+                memo[k] = if t.find(t.rules[k].re, text, pos) is .Some(x) { x + 2 } else { 1 }
+                if memo[k] == 1 { continue }
+            }
+            let a = memo[k] - 2
+            if a < best || (a == best && who.is_none() && end_last) {
+                best = a
+                who = .Some(k)
+                if a == pos { break }
+            }
+        }
+        if best > text.len() {
+            paint_range(mut paint, pos, text.len(), inner)
+            break
+        }
+        paint_range(mut paint, pos, best, inner)
+        let .Some(k) = who else {
+            let m = t.caps(top.c, text, pos)
+            if m.is_empty() { break }
+            stamp(mut paint, m, t.rules[top.r].tok, t.rules[top.r].ends)
+            stack.truncate(n - 1)
+            pos = whole(m).hi
+            continue
+        }
+        let m = t.caps(t.rules[k].re, text, pos)
+        if m.is_empty() { break }
+        let w = whole(m)
+        // Lo que envuelve a la regla se ve donde ella no pinta.
+        paint_range(mut paint, w.lo, w.hi, inner)
+        stamp(mut paint, m, t.rules[k].tok, t.rules[k].caps)
+        let next = umin(w.hi + clen(text, w.hi), text.len())
+        if t.rules[k].kind == MATCH {
+            pos = w.hi
+            if w.lo == w.hi {
+                paint_range(mut paint, w.hi, next, inner)
+                pos = next
+            }
+            continue
+        }
+        let close = backrefs(t.rules[k].close, text, m)
+        let c = t.re(close)
+        t.ready(c)
+        let f = Frame { r: k, c }
+        if w.lo == w.hi && ((n > 0 && top == f) || n > 60) {
+            pos = umax(next, pos + 1)
+        } else {
+            stack.push(f)
+            pos = w.hi
+        }
+    }
+    let a: u64 = 0
+    i = 0
+    while i < s.len() {
+        if paint[i] != paint[a] {
+            out.push(Span { a, b: i, t: paint[a] })
+            a = i
+        }
+        i += clen(s, i)
+    }
+    if a < s.len() { out.push(Span { a, b: s.len(), t: paint[a] }) }
+    t.id(stack)
+}
+/// El cierre puede repetir algo que capturó la apertura (\1), como en un heredoc.
+priv fn backrefs(src: str, text: str, m: Vec<Option<regex.Span>>) -> str {
+    if !src.contains("\\") { return src.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < src.len() {
+        if src.byte(i) != 92 || i + 1 >= src.len() {
+            out.push(src[i..i + clen(src, i)])
+            i += clen(src, i)
+            continue
+        }
+        let d = src.byte(i + 1)
+        if d >= 48 && d <= 57 {
+            let g = (d - 48).to_u64()
+            if g < m.len() { if m[g] is .Some(x) { out.push(quote_re(text[x.lo..x.hi].clone())) } }
+            i += 2
+            continue
+        }
+        let e = i + 1 + clen(src, i + 1)
+        out.push(src[i..e])
+        i = e
+    }
+    out
+}
+priv fn quote_re(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = ch(s, i)
+        if c < 128 && !is_word(c) && !is_space(c) { out.push("\\") }
+        out.push(s[i..i + clen(s, i)])
+        i += clen(s, i)
+    }
+    out
+}
+
+test "gramatica con bloques, inclusiones y referencias" {
+    let g = std.json.Value.parse(r##"{"scopeName":"source.x","patterns":[{"include":"#todo"}],"repository":{
+      "todo":{"patterns":[{"include":"#com"},{"include":"#str"},{"include":"#doc"},{"match":"\\b(fn)\\s+(\\w+)","captures":{"1":{"name":"keyword.other"},"2":{"name":"entity.name.function"}}}]},
+      "com":{"begin":"/\\*","end":"\\*/","name":"comment.block","patterns":[{"include":"#com"}]},
+      "str":{"begin":"\"","end":"\"","name":"string.quoted","patterns":[{"match":"\\\\.","name":"constant.numeric"}]},
+      "doc":{"begin":"<<(\\w+)","end":"^\\1$","contentName":"string.unquoted"}}}"##) ?? .Null
+    let t = Tm.new()
+    t.load("source.x", g)
+    assert t.wanted.is_empty()
+    let s = "fn año \"a\\\"b\" /* x /* y */"
+    let v: Vec<Span> = []
+    let st = t.line("source.x", s, 0, mut v)
+    let got = ""
+    for x in v { if x.t != T_TEXT { got.push("${s[x.a..x.b]}:${x.t}|") } }
+    assert got == "fn:1|año:6|\"a:3|\\\":4|b\":3|/* x /* y */:5|"
+    assert st != 0
+    assert t.line("source.x", "fin */ fn", st, mut v) == 0
+    let a = t.line("source.x", "<<FIN", 0, mut v)
+    v.clear()
+    let b = t.line("source.x", "fn no", a, mut v)
+    assert a == b && v[0].t == T_STR
+    assert t.line("source.x", "FIN", b, mut v) == 0
+}

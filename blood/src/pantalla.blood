@@ -1,0 +1,116 @@
+/// Escribe en la terminal solo las celdas que cambiaron.
+namespace txb
+
+pub struct Paint {
+    rgb: bool,
+    prev: Vec<Cell> = [],
+    w: u64 = 0,
+    h: u64 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+priv fn far(a: u32, b: u32) -> u32 {
+    let d = if a > b { a - b } else { b - a }
+    d * d
+}
+priv fn Paint.color(mut p: Paint, c: u32, n: str) {
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let b = c & 255
+    p.out.push_str("\u{1b}[")
+    p.out.push_str(n)
+    if p.rgb {
+        p.out.push_str(";2;")
+        p.out.push_u64(r.to_u64())
+        p.out.push_str(";")
+        p.out.push_u64(g.to_u64())
+        p.out.push_str(";")
+        p.out.push_u64(b.to_u64())
+    } else {
+        let x = step(r)
+        let y = step(g)
+        let z = step(b)
+        let cube = far(level(x), r) + far(level(y), g) + far(level(z), b)
+        let m = (r + g + b) / 3
+        let gi = if m > 238 { 23 } else if m < 3 { 0 } else { (m - 3) / 10 }
+        let gv = 8 + gi * 10
+        let gray = far(gv, r) + far(gv, g) + far(gv, b)
+        p.out.push_str(";5;")
+        p.out.push_u64((if gray < cube { 232 + gi } else { 16 + 36 * x + 6 * y + z }).to_u64())
+    }
+    p.out.push_str("m")
+}
+priv fn step(v: u32) -> u32 { if v < 48 { 0 } else if v < 115 { 1 } else { (v - 35) / 40 } }
+priv fn Paint.goto(mut p: Paint, x: u64, y: u64) {
+    p.out.push_str("\u{1b}[")
+    p.out.push_u64(y + 1)
+    p.out.push_str(";")
+    p.out.push_u64(x + 1)
+    p.out.push_str("H")
+}
+/// Prepara en `out` los cambios desde el cuadro anterior.
+pub fn Paint.frame(mut p: Paint, g: Grid, cursor: Option<(u64, u64)>) {
+    p.out.clear()
+    p.out.push_str("\u{1b}[?2026h\u{1b}[?25l")
+    let full = p.w != g.w || p.h != g.h
+    if full {
+        p.w = g.w
+        p.h = g.h
+        p.out.push_str("\u{1b}[0m\u{1b}[2J")
+        p.prev = Vec.filled(g.cells.len(), Cell { ch: 0xffffffff })
+    }
+    let n = g.cells.len()
+    // Dónde quedó el cursor real; `n` es "no se sabe".
+    let at = n
+    let fresh = true
+    let fg: u32 = 0
+    let bg: u32 = 0
+    let st: u8 = 0
+    for i in 0..n {
+        let c = g.cells[i]
+        if c.ch == 0 {
+            // Lo pinta la mitad izquierda, que también se repinta si esta cambió.
+            if at == i { at = i + 1 }
+            p.prev[i] = c
+            continue
+        }
+        let wide = i + 1 < n && g.cells[i + 1].ch == 0
+        if p.prev[i] == c && (!wide || p.prev[i + 1] == g.cells[i + 1]) { continue }
+        p.prev[i] = c
+        if at != i || i % g.w == 0 { p.goto(i % g.w, i / g.w) }
+        if fresh || st != c.at {
+            p.out.push_str("\u{1b}[0")
+            if c.at & BOLD != 0 { p.out.push_str(";1") }
+            if c.at & ITALIC != 0 { p.out.push_str(";3") }
+            if c.at & UNDER != 0 { p.out.push_str(";4") }
+            p.out.push_str("m")
+            fresh = true
+        }
+        if fresh || fg != c.fg { p.color(c.fg, "38") }
+        if fresh || bg != c.bg { p.color(c.bg, "48") }
+        fresh = false
+        fg = c.fg
+        bg = c.bg
+        st = c.at
+        if c.ch < 128 { p.out.push_byte(c.ch.to_u8()) } else { let _ = p.out.push_scalar(c.ch) }
+        at = i + 1
+        // Tras un ancho o un icono raro el cursor real puede no estar donde creemos.
+        if c.ch >= 128 && (wide || c.ch >= 0xe000) { at = n }
+    }
+    if cursor is .Some(c) {
+        p.goto(c.0, c.1)
+        p.out.push_str("\u{1b}[?25h")
+    }
+    p.out.push_str("\u{1b}[?2026l")
+}
+
+test "solo se escriben las celdas que cambian" {
+    let p = Paint { rgb: true }
+    let g = Grid { w: 4, h: 2, cells: Vec.filled(8, Cell {}) }
+    p.frame(g, .None)
+    g.cells[5].ch = 120
+    p.frame(g, .Some((2, 1)))
+    let s = p.out.to_str()?
+    assert s.contains("\u{1b}[2;2H") && s.contains("x")
+    assert s.contains("\u{1b}[2;3H\u{1b}[?25h")
+    assert std.text.split(s, " ").len() == 1
+}

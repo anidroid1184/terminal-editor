@@ -1,0 +1,1655 @@
+/// Estado del editor y todo lo que pasa cuando llega una tecla o un clic.
+/// No sabe de hilos ni de procesos: deja pedidos en `jobs` y `term_ops`, y
+/// `main` le trae las respuestas con `App.msg`.
+namespace txb
+
+@derive(Copy, Eq)
+pub enum Focus { Editor, Tree, Term }
+@derive(Eq)
+pub enum Hit {
+    Tree(u64),
+    TreeBg,
+    Tab(u64),
+    CloseTab(u64),
+    Editor,
+    Term,
+    TermTab(u64),
+    Item(u64),
+    Opt(u64),
+    Overlay,
+    Outside,
+    Comp(u64),
+    Cmd(str),
+    SideEdge,
+    TermEdge,
+    Scroll,
+    Nothing,
+}
+pub struct Area { r: Rect, h: Hit }
+pub struct Node { path: str, name: str, dir: bool, depth: u64, open: bool }
+
+/// Campo de texto de una línea.
+pub struct Input {
+    s: str = "",
+    c: u64 = 0,
+    /// Lo que ya venía escrito se reemplaza con la primera letra.
+    fresh: bool = false,
+}
+pub fn input_of(s: str) -> Input { Input { s: s.clone(), c: s.len() } }
+priv fn Input.clear(mut i: Input) {
+    i.s = ""
+    i.c = 0
+}
+priv fn Input.cut(mut i: Input, a: u64, b: u64, by: str) {
+    i.s = "${i.s[0..a]}$by${i.s[b..i.s.len()]}"
+    i.c = a + by.len()
+}
+/// Devuelve true si el texto cambió.
+pub fn Input.key(mut i: Input, k: Key) -> bool {
+    let fresh = i.fresh
+    i.fresh = false
+    if fresh && k.m == 0 && (is_char(k.k) || k.k == K_BACK || k.k == K_DEL) {
+        i.clear()
+        if !is_char(k.k) { return true }
+    }
+    if is_char(k.k) && k.m == 0 {
+        i.cut(i.c, i.c, chr(k.k))
+        return true
+    }
+    if k.k == 117 && k.m == M_CTRL {
+        i.clear()
+        return true
+    }
+    if (k.k == K_BACK && k.m & M_CTRL != 0) || ((k.k == 104 || k.k == 119) && k.m == M_CTRL) {
+        let a = i.c
+        while a > 0 && !is_word(before(i.s, a)) { a = back(i.s, a) }
+        while a > 0 && is_word(before(i.s, a)) { a = back(i.s, a) }
+        i.cut(a, i.c, "")
+        return true
+    }
+    match k.k {
+        K_BACK => if i.c > 0 {
+            i.cut(back(i.s, i.c), i.c, "")
+            return true
+        },
+        K_DEL => if i.c < i.s.len() {
+            i.cut(i.c, i.c + clen(i.s, i.c), "")
+            return true
+        },
+        K_LEFT => { i.c = back(i.s, i.c) },
+        K_RIGHT => if i.c < i.s.len() { i.c += clen(i.s, i.c) },
+        K_HOME => { i.c = 0 },
+        K_END => { i.c = i.s.len() },
+        _ => {},
+    }
+    false
+}
+pub fn Input.paste(mut i: Input, s: str) {
+    if i.fresh { i.clear() }
+    i.fresh = false
+    let out = ""
+    let j: u64 = 0
+    while j < s.len() {
+        if !is_ctl(ch(s, j)) { out.push(s[j..j + clen(s, j)]) }
+        j += clen(s, j)
+    }
+    i.cut(i.c, i.c, out)
+}
+
+pub enum Do { Open(str, Option<Pos>), Goto(Pos), Cmd(str), Theme(u64), Install(str), Remove(str, str), Nothing }
+pub struct Item { icon: Option<Icon> = .None, label: str, detail: str = "", hits: Vec<u64> = [], act: Do = .Nothing }
+@derive(Copy, Eq)
+pub enum PalMode { Any, Themes, Store, Exts }
+pub enum Ask { Nothing, SaveAs(u64), NewFile(str), Rename(str) }
+pub enum Yes { SaveClose(u64), DropClose(u64), SaveQuit, Quit, Delete(str), Uninstall(str), Overwrite(u64), Reload(u64), No }
+pub struct Opt { label: str, y: Yes }
+
+@derive(Copy, Eq)
+pub enum Over { Closed, Pal, Prompt, Confirm }
+/// Lo que se muestra encima del editor: la paleta, una pregunta o un aviso.
+pub struct Overlay {
+    kind: Over = .Closed,
+    input: Input = Input {},
+    sel: u64 = 0,
+    top: u64 = 0,
+    items: Vec<Item> = [],
+    mode: PalMode = .Any,
+    busy: bool = false,
+    title: str = "",
+    text: str = "",
+    ask: Ask = .Nothing,
+    opts: Vec<Opt> = [],
+}
+pub struct Find { on: bool = false, q: Input = Input {}, to: Input = Input {}, replacing: bool = false, in_to: bool = false, active: bool = false }
+pub struct CompItem { word: str, kind: str, snip: Option<Snip> = .None }
+pub struct Comp { on: bool = false, from: Pos = Pos {}, items: Vec<CompItem> = [], sel: u64 = 0, touched: bool = false }
+
+pub const G_NONE: u8 = 0
+pub const G_NEW: u8 = 1
+pub const G_MOD: u8 = 2
+pub const G_DEL: u8 = 3
+pub struct GitFile { path: str, k: u8 }
+pub struct Found { path: str, line: u64, text: str }
+
+/// Trabajo que se hace por fuera del hilo que dibuja.
+pub enum Job { Index(str), Grep(str, str, u64), Git(str), Exts, Store(str, u64), Install(str) }
+pub enum Msg {
+    Index(Vec<str>),
+    Found(u64, Vec<Found>),
+    Git(str, Vec<GitFile>),
+    Exts(Vec<Ext>),
+    Store(u64, Result<Vec<StoreItem>, str>),
+    Installed(Result<Installed, str>),
+}
+pub struct NewTerm { id: u64, cols: u64, rows: u64 }
+
+pub struct App {
+    root: str,
+    conf: str,
+    grid: Grid = Grid {},
+    cursor: Option<(u64, u64)> = .None,
+    hl: Hl,
+    grammars: Vec<GrammarRef> = [],
+    docs: Vec<Doc> = [],
+    tab: u64 = 0,
+    focus: Focus = .Editor,
+    tree: Vec<Node> = [],
+    tree_sel: u64 = 0,
+    tree_top: u64 = 0,
+    expanded: Map<str, bool> = Map.new(),
+    side: bool = true,
+    side_w: u64 = 30,
+    term_open: bool = false,
+    term_h: u64 = 0,
+    terms: Vec<Term> = [],
+    term_tab: u64 = 0,
+    term_next: u64 = 1,
+    over: Overlay = Overlay {},
+    find: Find = Find {},
+    comp: Comp = Comp {},
+    theme: Theme,
+    want_theme: str,
+    exts: Vec<Ext> = [],
+    exts_ready: bool = false,
+    snips: Vec<Snip> = [],
+    snips_for: Vec<str> = [],
+    files: Vec<str> = [],
+    indexed: bool = false,
+    grep_id: u64 = 0,
+    grep: Vec<Found> = [],
+    store_id: u64 = 0,
+    store: Vec<StoreItem> = [],
+    store_err: str = "",
+    installing: bool = false,
+    git: Map<str, u8> = Map.new(),
+    git_dirs: Map<str, bool> = Map.new(),
+    branch: str = "",
+    hits: Vec<Area> = [],
+    toast: str = "",
+    toast_bad: bool = false,
+    quit: bool = false,
+    nerd: bool = false,
+    /// Milisegundos que tardó la primera pantalla, ya como texto.
+    boot: str = "",
+    clip: str = "",
+    /// Milisegundos, los pone el bucle principal.
+    now: u64 = 0,
+    click_at: u64 = 0,
+    click_x: u64 = 0,
+    click_y: u64 = 0,
+    click_n: u64 = 0,
+    drag: Hit = .Nothing,
+    term_dirty: bool = false,
+    // Pedidos para el bucle principal.
+    jobs: Vec<Job> = [],
+    copied: Option<str> = .None,
+    open_terms: Vec<NewTerm> = [],
+    shut_terms: Vec<u64> = [],
+}
+
+pub fn file_icon(name: str) -> Icon {
+    let n = std.text.lower(name_of(name))
+    icon_of(n, if n.contains(".") { cut_after(n, ".") } else { "" })
+}
+priv fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "no existe",
+        .Denied | .NotPermitted => "no tienes permiso",
+        .Exists => "ya existe",
+        .NotDir => "la ruta pasa por un archivo",
+        .IsDir => "es una carpeta",
+        .NotEmpty => "la carpeta no está vacía",
+        .Other { code } => "error $code del sistema",
+        _ => "error del sistema",
+    }
+}
+pub fn exists(p: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(p)).ok() ?? false }
+/// Sigue enlaces simbólicos.
+priv fn real_stat(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let s = (try std.sys.Fs.stat(p)).ok()?
+    if s.kind != .Symlink { return .Some(s) }
+    let r = (try std.sys.Fs.resolve(p)).ok()?
+    (try std.sys.Fs.stat(r)).ok()
+}
+pub fn is_dir(p: str) -> bool needs { std.sys.Fs } { if real_stat(p) is .Some(s) { s.kind == .Dir } else { false } }
+/// 0 si no existe.
+priv fn mtime(p: str) -> i64 needs { std.sys.Fs } { if real_stat(p) is .Some(s) { s.modified.ns } else { 0 } }
+/// Escribe sin cambiar permisos, dueño ni enlaces.
+pub fn write_file(p: str, b: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(p, .Truncate) catch { e => return .Some(io_text(e)) }
+    let r = (try std.sys.Fs.write_all(fd, b)).err()
+    let c = (try std.sys.Fs.close(move fd)).err()
+    if r is .Some(e) { return .Some(io_text(e)) }
+    if c is .Some(e) { return .Some(io_text(e)) }
+    .None
+}
+
+pub fn App.new(root: str, conf: str, cfg: std.json.Value, w: u64, h: u64) -> App needs { std.sys.Fs } {
+    let want = js(cfg, "theme")
+    let theme = theme_of(0)
+    let found = false
+    for i in 0..THEMES {
+        if theme_name(i) == want {
+            theme = theme_of(i)
+            found = true
+        }
+    }
+    if !found { if cfg.get_view("themeColors") is .Some(v) { theme = theme_from_list(v, want) ?? theme } }
+    let side = if cfg.get_view("sidebar") is .Some(v) { v.as_bool() ?? true } else { true }
+    let nerd = if cfg.get_view("nerdFont") is .Some(v) { v.as_bool() ?? false } else { false }
+    let a = App { root: root.clone(), conf: conf.clone(), hl: Hl.new(), theme, want_theme: want, side: side && w >= 72, nerd }
+    a.expanded.insert(root.clone(), true)
+    a.grid.resize(w, h)
+    if a.side { a.rebuild_tree() }
+    a
+}
+/// Lo que no hace falta para el primer cuadro se carga después de pintarlo.
+pub fn App.after_first_frame(mut a: App) {
+    a.jobs.push(.Exts)
+    a.jobs.push(.Git(a.root.clone()))
+}
+priv fn App.save_cfg(mut a: App) needs { std.sys.Fs } {
+    let name = std.json.Value.Str { value: a.theme.name.clone() }.encode()
+    let s = "{\n  \"nerdFont\": ${a.nerd},\n  \"sidebar\": ${a.side},\n  \"theme\": $name,\n  \"themeColors\": ${a.theme.to_list()}\n}\n"
+    let _ = try std.sys.Fs.make_dir_all(a.conf)
+    let _ = write_file(join(a.conf, "config.json"), s)
+}
+pub fn App.say(mut a: App, s: str) {
+    a.toast = s.clone()
+    a.toast_bad = false
+}
+pub fn App.err(mut a: App, s: str) {
+    a.toast = s.clone()
+    a.toast_bad = true
+}
+pub fn App.has_doc(a: App) -> bool { a.tab < a.docs.len() }
+pub fn App.narrow(a: App) -> bool { a.grid.w < 72 }
+pub fn App.rel(a: App, p: str) -> str {
+    if p == a.root { return "" }
+    if !inside(p, a.root) { return p.clone() }
+    tail(p, a.root.len() + (if a.root.ends_with("/") { 0 } else { 1 }))
+}
+priv fn App.path(a: App) -> str { if a.has_doc() { a.docs[a.tab].path.clone() } else { "" } }
+
+// ---- explorador ----
+pub fn App.rebuild_tree(mut a: App) needs { std.sys.Fs } {
+    let keep = if a.tree_sel < a.tree.len() { a.tree[a.tree_sel].path.clone() } else { "" }
+    let out: Vec<Node> = []
+    a.add_nodes(a.root, 0, mut out)
+    a.tree = out
+    a.select_node(keep)
+    a.tree_sel = umin(a.tree_sel, sub(a.tree.len(), 1))
+}
+priv fn App.select_node(mut a: App, p: str) {
+    for i in 0..a.tree.len() {
+        if a.tree[i].path == p {
+            a.tree_sel = i
+            return
+        }
+    }
+}
+priv struct Named2 { low: str, name: str, dir: bool }
+priv fn App.add_nodes(a: App, dir: str, depth: u64, mut out: Vec<Node>) needs { std.sys.Fs } {
+    if depth > 60 { return }
+    let v: Vec<Named2> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name == ".git" || e.name == ".DS_Store" { continue }
+        let d = if e.kind == .Symlink { is_dir(join(dir, e.name)) } else { e.kind == .Dir }
+        v.push(Named2 { low: std.text.lower(e.name), name: e.name.clone(), dir: d })
+    }
+    v.sort_by { x, y => if x.dir != y.dir { if x.dir { std.Ordering.Less } else { std.Ordering.Greater } } else { x.low.cmp(y.low) } }
+    for e in v {
+        let path = join(dir, e.name)
+        let open = e.dir && a.expanded.contains_str(path)
+        out.push(Node { path: path.clone(), name: e.name.clone(), dir: e.dir, depth, open })
+        if open { a.add_nodes(path, depth + 1, mut out) }
+    }
+}
+priv fn App.reveal(mut a: App, p: str) needs { std.sys.Fs } {
+    let d = dir_of(p)
+    while !d.is_empty() && inside(d, a.root) {
+        a.expanded.insert(d.clone(), true)
+        if d == "/" { break }
+        d = dir_of(d)
+    }
+    if a.side {
+        a.rebuild_tree()
+        a.select_node(p)
+    }
+}
+/// Arma el explorador con el archivo abierto ya seleccionado.
+priv fn App.show_active(mut a: App) needs { std.sys.Fs } {
+    let p = a.path()
+    if p.is_empty() { a.rebuild_tree() } else { a.reveal(p) }
+}
+priv fn App.toggle_dir(mut a: App, i: u64) needs { std.sys.Fs } {
+    let p = a.tree[i].path.clone()
+    if a.expanded.contains_str(p) { let _ = a.expanded.remove(p) } else { a.expanded.insert(p, true) }
+    a.rebuild_tree()
+}
+priv fn App.activate(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.tree.len() { return }
+    a.tree_sel = i
+    if a.tree[i].dir {
+        a.toggle_dir(i)
+    } else {
+        let p = a.tree[i].path.clone()
+        let _ = a.open(p, .None)
+    }
+}
+/// Carpeta donde se crearía algo nuevo.
+priv fn App.here(a: App) -> str {
+    if a.tree_sel >= a.tree.len() { return a.root.clone() }
+    if a.tree[a.tree_sel].dir { a.tree[a.tree_sel].path.clone() } else { dir_of(a.tree[a.tree_sel].path) }
+}
+pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
+    if a.side { a.rebuild_tree() }
+    a.jobs.push(.Git(a.root.clone()))
+    a.check_disk()
+}
+/// Trae los cambios hechos por fuera en archivos que aquí no se han tocado.
+priv fn App.check_disk(mut a: App) needs { std.sys.Fs } {
+    for i in 0..a.docs.len() {
+        if a.docs[i].path.is_empty() || a.docs[i].dirty() { continue }
+        let m = mtime(a.docs[i].path)
+        if m != 0 && m != a.docs[i].mtime { a.reload(i) }
+    }
+}
+priv fn App.reload(mut a: App, i: u64) needs { std.sys.Fs } {
+    let p = a.docs[i].path.clone()
+    let b = (try std.sys.Fs.read(p)).ok() ?? { return }
+    let s = std.text.from_utf8_slice(b) catch { _ => return }
+    let fresh = Doc.new(a.hl, p, s)
+    let t = fresh.text()
+    a.docs[i].crlf = fresh.crlf
+    a.docs[i].bom = fresh.bom
+    if a.docs[i].text() != t { a.docs[i].set_text(t) }
+    a.docs[i].mtime = mtime(p)
+    a.docs[i].mark_saved()
+}
+/// Cambia todo el texto en un solo paso, sin mover el cursor de sitio.
+pub fn Doc.set_text(mut d: Doc, t: str) {
+    let cur = d.cur
+    d.group()
+    let _ = d.replace(Pos {}, d.end(), t)
+    d.ungroup()
+    d.cur = d.clamp(cur)
+}
+
+// ---- archivos ----
+pub fn App.add_doc(mut a: App, i: u64, move d: Doc) needs { std.sys.Fs } {
+    if a.hl.langs[d.lang].mode == .Grammar { a.need_grammar(a.hl.langs[d.lang].scope.clone()) }
+    let _ = a.docs.insert(i, move d) ?? ()
+}
+/// Lee una gramática y las que ella pida.
+priv fn App.need_grammar(mut a: App, scope: str) needs { std.sys.Fs } {
+    if a.hl.tm.has(scope) { return }
+    a.hl.tm.wanted.push(scope.clone())
+    while a.hl.tm.wanted.try_pop() is .Some(s) {
+        if a.hl.tm.has(s) { continue }
+        let v: std.json.Value = .Null
+        for g in a.grammars { if g.scope == s { v = jsonc(std.text.from_utf8_lossy((try std.sys.Fs.read(g.path)).ok() ?? [])) ?? .Null } }
+        a.hl.tm.load(s, v)
+    }
+}
+pub fn App.open(mut a: App, p: str, at: Option<Pos>) -> bool needs { std.sys.Fs } {
+    let i = a.docs.find_index { d => d.path == p } ?? a.docs.len()
+    if i == a.docs.len() {
+        let r = a.rel(p)
+        let bad = ""
+        if real_stat(p) is .Some(s) {
+            if s.kind != .File { bad = "no es un archivo" } else if s.len > 500 << 20 { bad = "pesa más de 500 MB" }
+        }
+        let b: Vec<u8> = []
+        if bad.is_empty() { b = std.sys.Fs.read(p) catch { e => {
+            bad = io_text(e)
+            []
+        } } }
+        if !bad.is_empty() {
+            a.err("No pude abrir $r: $bad")
+            return false
+        }
+        for j in 0..umin(b.len(), 8000) {
+            if b[j] == 0 {
+                a.err("$r es un archivo binario, no lo abro como texto")
+                return false
+            }
+        }
+        let s = std.text.from_utf8_slice(b) catch { _ => {
+            a.err("$r no está en UTF-8; no lo abro para no dañarlo")
+            return false
+        } }
+        let d = Doc.new(a.hl, p, s)
+        d.mtime = mtime(p)
+        i = if a.docs.is_empty() { 0 } else { a.tab + 1 }
+        a.add_doc(i, move d)
+    }
+    a.go_tab(i)
+    a.reveal(p)
+    if at is .Some(x) {
+        a.docs[i].go(x, false)
+        a.docs[i].top = sub(a.docs[i].cur.l, 8)
+    }
+    if a.narrow() { a.side = false }
+    true
+}
+priv fn App.go_tab(mut a: App, i: u64) {
+    if i < a.docs.len() {
+        a.tab = i
+        a.focus = .Editor
+        a.comp.on = false
+        a.docs[i].follow = true
+    }
+}
+priv fn opt(label: str, y: Yes) -> Opt { Opt { label: label.clone(), y: y.clone() } }
+priv fn App.close_tab(mut a: App, i: u64, force: bool) {
+    if i >= a.docs.len() { return }
+    if a.docs[i].dirty() && !force {
+        a.tab = i
+        let text = "${a.docs[i].name()} tiene cambios sin guardar."
+        a.confirm("Cerrar archivo", text, [opt("Guardar", .SaveClose(i)), opt("Descartar cambios", .DropClose(i)), opt("Cancelar", .No)])
+        return
+    }
+    let _ = a.docs.try_remove(i)
+    a.comp.on = false
+    if a.tab > i || a.tab >= a.docs.len() { a.tab = sub(a.tab, 1) }
+}
+priv fn App.confirm(mut a: App, title: str, text: str, opts: Vec<Opt>) {
+    a.over = Overlay { kind: .Confirm, title: title.clone(), text: text.clone(), opts: opts.clone() }
+}
+priv fn App.prompt(mut a: App, title: str, hint: str, s: str, ask: Ask) {
+    a.over = Overlay { kind: .Prompt, title: title.clone(), text: hint.clone(), input: input_of(s), ask: ask.clone() }
+}
+pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
+    if i >= a.docs.len() { return false }
+    let p = a.docs[i].path.clone()
+    if p.is_empty() {
+        a.tab = i
+        a.prompt("Guardar como", "Ruta desde la carpeta del proyecto", "", .SaveAs(i))
+        return false
+    }
+    let disk = mtime(p)
+    if !force && disk != 0 && disk != a.docs[i].mtime {
+        a.tab = i
+        let text = "${a.docs[i].name()} cambió en el disco desde que lo abriste."
+        a.confirm("El archivo cambió por fuera", text, [opt("Cancelar", .No), opt("Guardar mi versión", .Overwrite(i)), opt("Traer la del disco", .Reload(i))])
+        return false
+    }
+    if write_file(p, a.docs[i].bytes()) is .Some(e) {
+        a.err("No se guardó ${a.rel(p)}: $e")
+        return false
+    }
+    a.docs[i].mtime = mtime(p)
+    a.docs[i].mark_saved()
+    if disk == 0 { a.reveal(p) }
+    a.jobs.push(.Git(a.root.clone()))
+    a.say("Guardado ${a.rel(p)}")
+    true
+}
+priv fn App.answer(mut a: App, ask: Ask, text: str) needs { std.sys.Fs } {
+    let s = text.trim()
+    if s.is_empty() { return }
+    match ask {
+        .Nothing => {},
+        .SaveAs(i) => {
+            let p = join(a.root, s)
+            if exists(p) {
+                a.err("Ya existe $s; elige otro nombre")
+                return
+            }
+            let _ = try std.sys.Fs.make_dir_all(dir_of(p))
+            if i < a.docs.len() {
+                let old = a.docs[i].path.clone()
+                a.docs[i].path = p
+                if a.save(i, true) { a.docs[i].set_lang(a.hl) } else { a.docs[i].path = old }
+            }
+        },
+        .NewFile(dir) => {
+            let folder = s.ends_with("/")
+            while s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+            let p = join(dir, s)
+            if exists(p) {
+                a.err("Ya existe ${a.rel(p)}")
+                return
+            }
+            let bad: Option<str> = .None
+            std.sys.Fs.make_dir_all(if folder { p.clone() } else { dir_of(p) }) catch { e => { bad = .Some(io_text(e)) } }
+            if bad.is_none() && !folder { bad = write_file(p, "") }
+            if bad is .Some(e) { a.err("No se pudo crear: $e") } else if folder { a.reveal(p) } else { let _ = a.open(p, .None) }
+            a.jobs.push(.Git(a.root.clone()))
+        },
+        .Rename(from) => {
+            let to = join(a.root, s)
+            if to == from { return }
+            if exists(to) {
+                a.err("Ya existe $s")
+                return
+            }
+            let _ = try std.sys.Fs.make_dir_all(dir_of(to))
+            let bad = ""
+            std.sys.Fs.rename(from, to) catch { e => { bad = io_text(e) } }
+            if !bad.is_empty() {
+                a.err("No se pudo renombrar: $bad")
+                return
+            }
+            for i in 0..a.docs.len() {
+                let p = a.docs[i].path.clone()
+                if !p.is_empty() && inside(p, from) {
+                    a.docs[i].path = "$to${p[from.len()..p.len()]}"
+                    a.docs[i].set_lang(a.hl)
+                }
+            }
+            a.reveal(to)
+            a.jobs.push(.Git(a.root.clone()))
+        },
+    }
+}
+priv fn App.yes(mut a: App, y: Yes) needs { std.sys.Fs } {
+    match y {
+        .No => {},
+        .SaveClose(i) => if a.save(i, false) { a.close_tab(i, true) },
+        .DropClose(i) => a.close_tab(i, true),
+        .Overwrite(i) => { let _ = a.save(i, true) },
+        .Reload(i) => a.reload(i),
+        .Quit => { a.quit = true },
+        .SaveQuit => {
+            for i in 0..a.docs.len() { if a.docs[i].dirty() && !a.save(i, false) { return } }
+            a.quit = true
+        },
+        .Uninstall(d) => {
+            // Solo se borra dentro de la carpeta del editor, nunca las de VS Code.
+            if dir_of(d) != join(a.conf, "extensiones") {
+                a.err("No se quitó: es de VS Code; se quita desde allá")
+                return
+            }
+            let bad = ""
+            std.sys.Fs.remove_tree(d) catch { e => { bad = io_text(e) } }
+            if bad.is_empty() { a.say("Extensión quitada") } else { a.err("No se quitó: $bad") }
+            a.jobs.push(.Exts)
+        },
+        .Delete(p) => {
+            std.sys.Fs.remove_tree(p) catch { e => a.err("No se pudo borrar: ${io_text(e)}") }
+            // Los archivos con cambios se quedan abiertos para no perderlos.
+            let cur = a.path()
+            let i: u64 = 0
+            while i < a.docs.len() {
+                if !a.docs[i].dirty() && !a.docs[i].path.is_empty() && inside(a.docs[i].path, p) { let _ = a.docs.try_remove(i) } else { i += 1 }
+            }
+            a.tab = a.docs.find_index { d => d.path == cur } ?? 0
+            a.refresh()
+        },
+    }
+}
+
+// ---- terminal ----
+priv fn App.new_term(mut a: App) {
+    a.term_open = true
+    a.focus = .Term
+    let r = a.layout().term
+    let w = umax(sub(r.w, 1), 10)
+    let h = umax(sub(r.h, 1), 2)
+    let id = a.term_next
+    a.term_next += 1
+    a.terms.push(Term.new(id, w, h))
+    a.open_terms.push(NewTerm { id, cols: w, rows: h })
+    a.term_tab = a.terms.len() - 1
+}
+pub fn App.close_term(mut a: App, i: u64) {
+    if i >= a.terms.len() { return }
+    a.shut_terms.push(a.terms[i].id)
+    let _ = a.terms.try_remove(i)
+    a.term_tab = umin(a.term_tab, sub(a.terms.len(), 1))
+    if a.terms.is_empty() {
+        a.term_open = false
+        if a.focus == .Term { a.focus = .Editor }
+    }
+}
+/// El shell terminó, o no pudo empezar.
+pub fn App.term_exit(mut a: App, id: u64) {
+    if (a.terms.find_index { t => t.id == id }) is .Some(i) { a.close_term(i) }
+    a.term_dirty = true
+}
+
+// ---- respuestas de los otros hilos ----
+pub fn App.msg(mut a: App, m: Msg) needs { std.sys.Fs } {
+    match m {
+        .Git(branch, files) => {
+            a.branch = branch.clone()
+            a.git.clear()
+            a.git_dirs.clear()
+            for f in files {
+                a.git.insert(f.path.clone(), f.k)
+                let d = dir_of(f.path)
+                while !d.is_empty() && d != "/" && inside(d, a.root) && !a.git_dirs.contains_str(d) {
+                    a.git_dirs.insert(d.clone(), true)
+                    d = dir_of(d)
+                }
+            }
+        },
+        .Index(v) => {
+            a.files = v.clone()
+            a.indexed = true
+            a.filter(false)
+        },
+        .Found(id, v) => if id == a.grep_id {
+            a.grep = v.clone()
+            a.filter(false)
+        },
+        .Store(id, r) => if id == a.store_id {
+            a.store.clear()
+            a.store_err = ""
+            match r {
+                .Ok(v) => { a.store = v.clone() },
+                .Err(e) => { a.store_err = e.clone() },
+            }
+            a.filter(false)
+        },
+        .Installed(r) => {
+            a.installing = false
+            match r {
+                .Err(e) => a.err("No se instaló: $e"),
+                .Ok(x) => {
+                    a.filter(false)
+                    // Si trae temas, se abre la lista para probarlos de una vez.
+                    let title = ""
+                    for e in a.exts { if name_of(e.dir) == x.id && !e.themes.is_empty() { title = e.themes[0].label.clone() } }
+                    if !title.is_empty() && (a.over.kind == .Closed || (a.over.kind == .Pal && a.over.mode == .Store)) {
+                        a.palette("", .Themes)
+                        a.over.sel = a.over.items.find_index { i => i.label == title } ?? 0
+                        a.preview()
+                    }
+                    a.say("Instalada ${x.note}")
+                },
+            }
+        },
+        .Exts(v) => a.set_exts(v.clone()),
+    }
+}
+pub fn App.set_exts(mut a: App, move v: Vec<Ext>) needs { std.sys.Fs } {
+    a.exts = v
+    a.exts_ready = true
+    a.snips.clear()
+    a.snips_for.clear()
+    a.hl.langs.truncate(a.hl.own)
+    a.hl.tm = Tm.new()
+    a.grammars.clear()
+    for x in a.exts { x.register(mut a.hl, mut a.grammars) }
+    for i in 0..a.docs.len() {
+        a.docs[i].set_lang(a.hl)
+        let l = a.docs[i].lang
+        if a.hl.langs[l].mode == .Grammar { a.need_grammar(a.hl.langs[l].scope.clone()) }
+    }
+    // Si el tema venía de una extensión, tomar su versión más nueva.
+    for i in 0..THEMES { if theme_name(i) == a.want_theme { return } }
+    for x in a.exts {
+        for i in 0..x.themes.len() {
+            if x.themes[i].label == a.want_theme {
+                a.theme = x.theme(i) ?? a.theme
+                return
+            }
+        }
+    }
+}
+
+// ---- paleta ----
+pub fn App.palette(mut a: App, s: str, mode: PalMode) needs { std.sys.Fs } {
+    a.comp.on = false
+    a.over = Overlay { kind: .Pal, input: input_of(s), mode }
+    if mode == .Any { a.jobs.push(.Index(a.root.clone())) }
+    a.filter(true)
+}
+priv fn none(label: str) -> Item { Item { label: label.clone() } }
+priv fn downloads(n: u64) -> str {
+    if n >= 1_000_000 { "${n / 1_000_000}.${n / 100_000 % 10} M" } else if n >= 1000 { "${n / 1000} mil" } else { "$n" }
+}
+priv struct Ranked { n: i64, i: u64, item: Item }
+priv fn App.filter(mut a: App, typed: bool) needs { std.sys.Fs } {
+    if a.over.kind != .Pal { return }
+    let q = a.over.input.s.clone()
+    let busy = false
+    let items: Vec<Item> = []
+    let first = ch(q, 0)
+    let rest = if q.is_empty() { "" } else { tail(q, clen(q, 0)) }
+    if a.over.mode == .Store {
+        if typed {
+            a.store_id += 1
+            a.jobs.push(.Store(q, a.store_id))
+            busy = true
+        } else {
+            items = a.store_items()
+        }
+    } else if a.over.mode == .Exts {
+        for x in a.exts {
+            if fuzzy(q, x.title) is .Some(f) {
+                items.push(Item { icon: .Some(file_icon("a.rhai")), label: x.title.clone(), detail: x.summary(), hits: f.1.clone(), act: if x.dir.is_empty() { .Nothing } else { .Remove(x.dir.clone(), x.title.clone()) } })
+            }
+        }
+        if items.is_empty() { items.push(none(if a.exts_ready { "Ninguna coincide" } else { "Todavía están cargando" })) }
+    } else if a.over.mode == .Themes {
+        let l = a.theme_list()
+        for i in 0..l.len() {
+            if fuzzy(q, l[i].0) is .Some(f) { items.push(Item { label: l[i].0.clone(), detail: l[i].1.clone(), hits: f.1.clone(), act: .Theme(i) }) }
+        }
+    } else if first == 62 {
+        items = a.command_items(rest)
+    } else if first == 35 {
+        let q = rest.trim_start()
+        if typed {
+            a.grep_id += 1
+            a.grep.clear()
+            if q.len() >= 2 {
+                busy = true
+                a.jobs.push(.Grep(a.root.clone(), q.clone(), a.grep_id))
+            }
+        }
+        for h in a.grep { items.push(a.grep_item(h, q)) }
+        if items.is_empty() && !busy { items.push(none(if q.len() < 2 { "Escribe al menos dos letras" } else { "Sin resultados" })) }
+    } else if first == 58 {
+        let total = if a.has_doc() { a.docs[a.tab].lines.len() } else { 0 }
+        let n = number(rest.trim()) ?? 0
+        if n > 0 && total > 0 {
+            items.push(Item { label: "Ir a la línea ${umin(n, total)}", act: .Goto(Pos { l: umin(n, total) - 1, c: 0 }) })
+        } else {
+            items.push(none("Escribe un número de 1 a $total"))
+        }
+    } else if first == 64 {
+        items = a.symbol_items(rest)
+        if items.is_empty() { items.push(none("No hay funciones ni clases con ese nombre")) }
+    } else {
+        items = a.file_items(q)
+        busy = !a.indexed
+        if items.is_empty() && a.indexed { items.push(none("Ningún archivo coincide")) }
+    }
+    if typed {
+        a.over.sel = 0
+        a.over.top = 0
+    }
+    a.over.sel = umin(a.over.sel, sub(items.len(), 1))
+    a.over.items = items
+    a.over.busy = busy
+}
+priv fn upto(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(i) }
+    v
+}
+priv fn chars(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+priv fn App.store_items(a: App) -> Vec<Item> {
+    if !a.store_err.is_empty() { return [none("No se pudo buscar: ${a.store_err}")] }
+    if a.store.is_empty() { return [none("La tienda no tiene nada con ese nombre")] }
+    let items: Vec<Item> = []
+    for x in a.store {
+        let low = std.text.lower(x.id)
+        let have = a.exts.any { e => !e.dir.is_empty() && name_of(e.dir) == low }
+        let title = if have { "✓ ${x.title}" } else { x.title.clone() }
+        let label = if x.desc.is_empty() { title.clone() } else { "$title  ${x.desc}" }
+        let who = x.id[0..seek(x.id, 0, ".")].clone()
+        items.push(Item { label, detail: "$who  ↓${downloads(x.downloads)}", hits: upto(chars(title)), act: .Install(x.id.clone()) })
+    }
+    items
+}
+priv fn in_order(move v: Vec<Ranked>) -> Vec<Item> {
+    v.sort_by { x, y => if x.n != y.n { y.n.cmp(x.n) } else { x.i.cmp(y.i) } }
+    let out: Vec<Item> = []
+    for r in move v { out.push(r.item) }
+    out
+}
+priv fn App.command_items(a: App, q: str) -> Vec<Item> {
+    let v: Vec<Ranked> = []
+    for c in commands() {
+        if fuzzy(q, c.title) is .Some(f) { v.push(Ranked { n: f.0, i: v.len(), item: Item { label: c.title.clone(), detail: c.keys.clone(), hits: f.1.clone(), act: .Cmd(c.id.clone()) } }) }
+    }
+    for x in a.exts {
+        for c in x.commands {
+            if fuzzy(q, c.title) is .Some(f) {
+                let key = x.title.clone()
+                for k in x.keys { if k.cmd == c.id { key = std.text.upper(k.label) } }
+                v.push(Ranked { n: f.0, i: v.len(), item: Item { icon: .Some(file_icon("a.rhai")), label: c.title.clone(), detail: key, hits: f.1.clone(), act: .Cmd(c.id.clone()) } })
+            }
+        }
+    }
+    in_order(v)
+}
+priv fn App.grep_item(a: App, h: Found, q: str) -> Item {
+    let ms = matches(h.text, q)
+    let m: (u64, u64) = if ms.is_empty() { (0, 0) } else { ms[0] }
+    let cut = lead(h.text)
+    let hits: Vec<u64> = []
+    let i = cut
+    let n: u64 = 0
+    while i < h.text.len() {
+        if i >= m.0 && i < m.1 { hits.push(n) }
+        n += 1
+        i += clen(h.text, i)
+    }
+    Item { icon: .Some(file_icon(h.path)), label: tail(h.text, cut), detail: "${a.rel(h.path)}:${h.line + 1}", hits, act: .Open(h.path.clone(), .Some(Pos { l: h.line, c: m.0 })) }
+}
+priv fn App.symbol_items(mut a: App, q: str) -> Vec<Item> {
+    let items: Vec<Item> = []
+    if !a.has_doc() { return items }
+    let t = a.tab
+    let sp: Vec<Span> = []
+    for l in 0..umin(a.docs[t].lines.len(), 100_000) {
+        let st = a.docs[t].state_at(mut a.hl, l)
+        sp.clear()
+        let _ = a.hl.line(a.docs[t].lang, a.docs[t].lines[l], st, mut sp)
+        if symbol(a.hl.langs[a.docs[t].lang], a.docs[t].lines[l], sp) is .Some(s) {
+            if fuzzy(q, s) is .Some(f) { items.push(Item { label: s, detail: "línea ${l + 1}", hits: f.1.clone(), act: .Goto(Pos { l, c: 0 }) }) }
+        }
+    }
+    items
+}
+priv struct RankedFile { n: i64, r: str, p: str, hits: Vec<u64> }
+priv fn App.file_items(a: App, q: str) -> Vec<Item> {
+    let v: Vec<RankedFile> = []
+    for p in a.files {
+        let r = a.rel(p)
+        if fuzzy(q, r) is .Some(f) {
+            let open = a.docs.any { d => d.path == p }
+            v.push(RankedFile { n: f.0 + (if open { 6 } else { 0 }), r, p: p.clone(), hits: f.1.clone() })
+        }
+    }
+    v.sort_by { x, y => if x.n != y.n { y.n.cmp(x.n) } else if x.r.len() != y.r.len() { x.r.len().cmp(y.r.len()) } else { x.r.cmp(y.r) } }
+    v.truncate(200)
+    let items: Vec<Item> = []
+    for f in v {
+        let d = dir_of(f.r)
+        let n = if d.is_empty() { 0 } else { chars(d) + 1 }
+        let hits: Vec<u64> = []
+        for h in f.hits { if h >= n { hits.push(h - n) } }
+        items.push(Item { icon: .Some(file_icon(f.r)), label: name_of(f.r), detail: d, hits, act: .Open(f.p.clone(), .None) })
+    }
+    items
+}
+pub fn App.theme_list(a: App) -> Vec<(str, str)> {
+    let v: Vec<(str, str)> = []
+    for i in 0..THEMES { v.push((theme_name(i), "incluido")) }
+    for x in a.exts { for t in x.themes { v.push((t.label.clone(), x.title.clone())) } }
+    v
+}
+priv fn App.theme_at(a: App, n: u64) -> Option<Theme> needs { std.sys.Fs } {
+    if n < THEMES { return .Some(theme_of(n)) }
+    let i = n - THEMES
+    for x in a.exts {
+        if i < x.themes.len() { return x.theme(i) }
+        i -= x.themes.len()
+    }
+    .None
+}
+/// El tema se ve mientras se recorre la lista.
+priv fn App.preview(mut a: App) needs { std.sys.Fs } {
+    if a.over.kind != .Pal || a.over.mode != .Themes || a.over.sel >= a.over.items.len() { return }
+    let act = a.over.items[a.over.sel].act.clone()
+    if act is .Theme(i) {
+        let t = a.theme_at(i)
+        if t is .Some(x) { a.theme = x } else { a.err("No pude leer ese tema") }
+    }
+}
+priv fn App.accept(mut a: App) needs { std.sys.Fs } {
+    if a.over.kind != .Pal || a.over.sel >= a.over.items.len() { return }
+    let act = a.over.items[a.over.sel].act.clone()
+    if act is .Nothing { return }
+    a.over.kind = .Closed
+    match act {
+        .Nothing => {},
+        .Open(p, at) => { let _ = a.open(p, at) },
+        .Goto(p) => {
+            if a.has_doc() {
+                a.docs[a.tab].go(p, false)
+                a.docs[a.tab].top = sub(p.l, 8)
+            }
+            a.focus = .Editor
+        },
+        .Cmd(id) => a.run(id),
+        .Theme(i) => if a.theme_at(i) is .Some(t) {
+            a.want_theme = t.name.clone()
+            a.theme = t
+            a.save_cfg()
+        },
+        .Install(id) => if !a.installing {
+            a.installing = true
+            a.say("Instalando $id…")
+            a.jobs.push(.Install(id.clone()))
+        },
+        .Remove(d, name) => a.confirm("Quitar extensión", "¿Quitar $name? Puedes volver a instalarla desde la tienda.", [opt("Cancelar", .No), opt("Quitar", .Uninstall(d.clone()))]),
+    }
+}
+
+// ---- comandos de extensiones y snippets ----
+priv fn App.ext_command(mut a: App, id: str) needs { std.sys.Fs } {
+    if !a.has_doc() { return }
+    let t = a.tab
+    if id == "ejecutar.archivo" {
+        let cmd = runner(a.docs[t].lang_id, a.docs[t].path)
+        if cmd.is_empty() {
+            a.say("No sé cómo ejecutar archivos de tipo ${a.docs[t].lang_id}")
+            return
+        }
+        let _ = a.save(t, false)
+        if a.over.kind != .Closed { return }
+        if a.terms.is_empty() { a.new_term() }
+        a.term_open = true
+        a.focus = .Term
+        a.terms[a.term_tab].send("$cmd\r")
+        return
+    }
+    let some = a.docs[t].has_sel()
+    let s = if some { a.docs[t].sel_text() } else { a.docs[t].text() }
+    if id == "texto.contar" {
+        a.say("${words(s).len()} palabras, ${std.text.count(s, "\n") + 1} líneas, ${chars(s)} caracteres")
+        return
+    }
+    let r = transform(id, s)
+    if r == s { return }
+    if some { a.docs[t].insert(r) } else { a.docs[t].set_text(r) }
+}
+priv fn App.load_snips(mut a: App, lang: str) needs { std.sys.Fs } {
+    if !a.exts_ready || (a.snips_for.any { l => l == lang }) { return }
+    a.snips_for.push(lang.clone())
+    for x in a.exts {
+        for r in x.snippets {
+            if r.lang == lang { if x.load(r.path) is .Some(s) { for y in move snippets(s, lang) { a.snips.push(y) } } }
+        }
+    }
+}
+priv fn App.insert_snip(mut a: App, from: Pos, s: Snip) {
+    let t = a.tab
+    let line = a.docs[t].lines[from.l].clone()
+    let ind = line[0..lead(line)].clone()
+    let body = std.text.replace(std.text.replace(s.body, "\t", a.docs[t].indent), "\n", "\n$ind")
+    let e = expand(body)
+    let cur = a.docs[t].cur
+    let _ = a.docs[t].replace(from, cur, e.0)
+    a.docs[t].go(shift(from, e.0, e.1), false)
+    if e.2 > e.1 { a.docs[t].go(shift(from, e.0, e.2), true) }
+}
+/// Posición que queda `n` bytes después de `from` al escribir `t` allí.
+priv fn shift(from: Pos, t: str, n: u64) -> Pos {
+    let p = t[0..n].clone()
+    let i = std.text.rfind(p, "\n") catch { NotFound {} => return Pos { l: from.l, c: from.c + n } }
+    Pos { l: from.l + std.text.count(p, "\n"), c: n - i - 1 }
+}
+/// Dónde empieza la palabra que se está escribiendo, y cuál es.
+priv fn App.word_before(a: App) -> Option<(Pos, str)> {
+    if !a.has_doc() { return .None }
+    let p = a.docs[a.tab].cur
+    let s = a.docs[a.tab].lines[p.l][0..p.c].clone()
+    let n = p.c
+    while n > 0 && is_word(before(s, n)) { n = back(s, n) }
+    if n < p.c { .Some((Pos { l: p.l, c: n }, tail(s, n))) } else { .None }
+}
+priv struct Seen { w: str, n: u64 }
+priv fn App.suggest(mut a: App) needs { std.sys.Fs } {
+    a.comp.on = false
+    let .Some(wb) = a.word_before() else { return }
+    let w = wb.1.clone()
+    let t = a.tab
+    let l = a.docs[t].lang
+    let mode = a.hl.langs[l].mode
+    if chars(w) < 2 || is_digit(ch(w, 0)) || mode == .Plain || mode == .Markdown || mode == .Diff || mode == .Json { return }
+    let id = a.docs[t].lang_id.clone()
+    a.load_snips(id)
+    let lw = std.text.lower(w)
+    let items: Vec<CompItem> = []
+    for s in a.snips {
+        if items.len() < 4 && s.lang == id && std.text.lower(s.prefix).starts_with(lw) { items.push(CompItem { word: s.prefix.clone(), kind: "snippet", snip: .Some(s.clone()) }) }
+    }
+    let count: Map<str, u64> = Map.new()
+    let from = sub(a.docs[t].cur.l, 3000)
+    let c0 = low(ch(w, 0))
+    for y in from..umin(from + 6000, a.docs[t].lines.len()) {
+        let s = a.docs[t].lines[y]
+        if s.len() >= 5000 { continue }
+        let i: u64 = 0
+        while i < s.len() {
+            let c = ch(s, i)
+            if !is_word(c) {
+                i += clen(s, i)
+                continue
+            }
+            let b = i
+            while i < s.len() && is_word(ch(s, i)) { i += clen(s, i) }
+            if low(c) != c0 || i - b < 3 || i - b < w.len() { continue }
+            let x = s[b..i].clone()
+            if x != w && std.text.lower(x).starts_with(lw) { count.insert(x.clone(), (count.get_cloned_str(x) ?? 0) + 1) }
+        }
+    }
+    let ws: Vec<Seen> = []
+    for e in count.entries() { ws.push(Seen { w: e.0.clone(), n: e.1 }) }
+    ws.sort_by { x, y => if x.n != y.n { y.n.cmp(x.n) } else { x.w.cmp(y.w) } }
+    for i in 0..umin(ws.len(), 8) { items.push(CompItem { word: ws[i].w.clone(), kind: "en el archivo" }) }
+    let kw = a.hl.langs[l].kw.keys()
+    kw.sort()
+    for k in kw { if k != w && !count.contains_str(k) && std.text.lower(k).starts_with(lw) { items.push(CompItem { word: k.clone(), kind: "palabra clave" }) } }
+    items.truncate(8)
+    if !items.is_empty() { a.comp = Comp { on: true, from: wb.0, items } }
+}
+priv fn App.take_comp(mut a: App) {
+    if !a.comp.on || !a.has_doc() { return }
+    a.comp.on = false
+    let it = a.comp.items[a.comp.sel].clone()
+    let from = a.comp.from
+    if it.snip is .Some(s) {
+        a.insert_snip(from, s)
+    } else {
+        let cur = a.docs[a.tab].cur
+        let _ = a.docs[a.tab].replace(from, cur, it.word)
+    }
+}
+
+// ---- comandos ----
+pub fn App.run(mut a: App, id: str) needs { std.sys.Fs } {
+    a.comp.on = false
+    let t = a.tab
+    let any = a.has_doc()
+    let n = a.docs.len()
+    match id {
+        "files" => a.palette("", .Any),
+        "commands" => a.palette(">", .Any),
+        "grep" => {
+            let s = if any { a.docs[t].sel_text() } else { "" }
+            a.palette(if s.contains("\n") { "#" } else { "#$s" }, .Any)
+        },
+        "symbols" => a.palette("@", .Any),
+        "line" => a.palette(":", .Any),
+        "theme" => {
+            a.palette("", .Themes)
+            let now = a.theme.name.clone()
+            a.over.sel = a.over.items.find_index { i => i.label == now } ?? 0
+        },
+        "save" => { let _ = a.save(t, false) },
+        "save-as" => if any { a.prompt("Guardar como", "Ruta desde la carpeta del proyecto", a.rel(a.docs[t].path), .SaveAs(t)) },
+        "new" => {
+            let i = if n == 0 { 0 } else { t + 1 }
+            a.add_doc(i, Doc.new(a.hl, "", ""))
+            a.go_tab(i)
+        },
+        "new-file" => {
+            let h = a.here()
+            let r = a.rel(h)
+            a.prompt("Crear", "Se crea en ${if r.is_empty() { "." } else { r }}/. Termina en / para crear una carpeta", "", .NewFile(h))
+        },
+        "rename" => {
+            let p = if a.focus == .Editor { a.path() } else if a.tree_sel < a.tree.len() { a.tree[a.tree_sel].path.clone() } else { "" }
+            if !p.is_empty() { a.prompt("Renombrar o mover", "Ruta desde la carpeta del proyecto", a.rel(p), .Rename(p)) }
+        },
+        "delete" => if a.tree_sel < a.tree.len() {
+            let p = a.tree[a.tree_sel].path.clone()
+            let what = if a.tree[a.tree_sel].dir { "la carpeta y todo lo que tiene" } else { "el archivo" }
+            a.confirm("Borrar", "Se borra $what: ${a.rel(p)}. No pasa por la papelera.", [opt("Cancelar", .No), opt("Borrar", .Delete(p))])
+        },
+        "close" => a.close_tab(t, false),
+        "next" => if n > 0 { a.go_tab((t + 1) % n) },
+        "prev" => if n > 0 { a.go_tab((t + n - 1) % n) },
+        "undo" => if any && !a.docs[t].undo() { a.say("Nada más que deshacer") },
+        "redo" => if any && !a.docs[t].redo() { a.say("Nada más que rehacer") },
+        "find" | "replace" => if any {
+            let s = a.docs[t].sel_text()
+            if !s.is_empty() && !s.contains("\n") { a.find.q = input_of(s) }
+            a.find.on = true
+            a.find.replacing = id == "replace"
+            a.find.in_to = false
+            a.find.active = true
+            a.find.q.c = a.find.q.s.len()
+            a.find.q.fresh = true
+            a.focus = .Editor
+        },
+        "comment" => if any { a.docs[t].toggle_comment(a.hl.langs[a.docs[t].lang]) },
+        "move-up" => if any { a.docs[t].move_lines(false) },
+        "move-down" => if any { a.docs[t].move_lines(true) },
+        "dup" => if any { a.docs[t].dup_lines() },
+        "del-line" => if any { a.docs[t].delete_lines() },
+        "all" => if any {
+            a.docs[t].anchor = .Some(Pos {})
+            a.docs[t].cur = a.docs[t].end()
+        },
+        "copy" => if any {
+            // Sin selección se copia la línea entera, como en VS Code.
+            let s = if a.docs[t].has_sel() { a.docs[t].sel_text() } else { "${a.docs[t].lines[a.docs[t].cur.l]}\n" }
+            a.copied = .Some(s.clone())
+            a.clip = s
+        },
+        "cut" => if any {
+            a.run("copy")
+            if a.docs[t].has_sel() { a.docs[t].insert("") } else { a.docs[t].delete_lines() }
+        },
+        "paste" => {
+            let s = a.clip.clone()
+            a.paste(s)
+        },
+        "sidebar" => {
+            a.side = !a.side
+            if a.side { a.show_active() } else if a.focus == .Tree { a.focus = .Editor }
+            if !a.narrow() { a.save_cfg() }
+        },
+        "tree" => if a.focus == .Tree {
+            a.focus = .Editor
+            if a.narrow() { a.side = false }
+        } else {
+            if !a.side {
+                a.side = true
+                a.show_active()
+            }
+            a.focus = .Tree
+        },
+        "term" => if a.terms.is_empty() {
+            a.new_term()
+        } else if a.term_open && a.focus == .Term {
+            a.term_open = false
+            a.focus = .Editor
+        } else {
+            a.term_open = true
+            a.focus = .Term
+        },
+        "term-new" => a.new_term(),
+        "term-close" => a.close_term(a.term_tab),
+        "icons" => {
+            a.nerd = !a.nerd
+            a.save_cfg()
+            a.say(if a.nerd { "Iconos de Nerd Font. Si ves cuadritos, F6 vuelve a las insignias" } else { "Iconos en modo insignia" })
+        },
+        "exts" => a.palette("", .Exts),
+        "store" => a.palette("", .Store),
+        "refresh" => {
+            a.refresh()
+            a.jobs.push(.Exts)
+        },
+        "quit" => {
+            let k: u64 = 0
+            for d in a.docs { if d.dirty() { k += 1 } }
+            if k == 0 {
+                a.quit = true
+            } else {
+                let text = if k == 1 { "Hay 1 archivo con cambios sin guardar." } else { "Hay $k archivos con cambios sin guardar." }
+                a.confirm("Salir", text, [opt("Guardar todo y salir", .SaveQuit), opt("Salir sin guardar", .Quit), opt("Cancelar", .No)])
+            }
+        },
+        _ => a.ext_command(id),
+    }
+}
+pub fn App.paste(mut a: App, s: str) needs { std.sys.Fs } {
+    if s.is_empty() { return }
+    match a.over.kind {
+        .Pal => {
+            a.over.input.paste(s)
+            a.filter(true)
+            return
+        },
+        .Prompt => {
+            a.over.input.paste(s)
+            return
+        },
+        .Confirm => return,
+        .Closed => {},
+    }
+    if a.focus == .Term {
+        if a.term_tab < a.terms.len() { a.terms[a.term_tab].paste(s) }
+        return
+    }
+    if a.find.on && a.find.active {
+        if a.find.in_to { a.find.to.paste(s) } else { a.find.q.paste(s) }
+        return
+    }
+    if a.has_doc() { a.docs[a.tab].insert(std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n")) }
+    a.comp.on = false
+}
+
+// ---- entrada ----
+pub fn App.resize(mut a: App, w: u64, h: u64) {
+    let was = a.narrow()
+    a.grid.resize(w, h)
+    if a.narrow() && !was { a.side = false }
+    if a.has_doc() { a.docs[a.tab].follow = true }
+}
+pub fn App.key(mut a: App, k: Key) needs { std.sys.Fs } {
+    a.toast = ""
+    if a.over.kind != .Closed {
+        a.overlay_key(k)
+        return
+    }
+    let ctrl = k.m & M_CTRL != 0
+    let shift = k.m & M_SHIFT != 0
+    let alt = k.m == M_ALT
+    let c = k.k
+    // Atajos que funcionan también dentro de la terminal.
+    if c == K_F + 1 || (c == 112 && ctrl && shift) {
+        a.run("commands")
+        return
+    }
+    if ctrl && (c == 106 || c == 96) {
+        a.run("term")
+        return
+    }
+    if alt && c >= 49 && c <= 57 {
+        a.go_tab((c - 49).to_u64())
+        return
+    }
+    if a.focus == .Term {
+        if a.term_tab >= a.terms.len() { return }
+        if shift && (c == K_PGUP || c == K_PGDN) { a.terms[a.term_tab].scroll(if c == K_PGUP { -8 } else { 8 }) } else { a.terms[a.term_tab].key(k) }
+        return
+    }
+    let id = if ctrl {
+        match c {
+            112 => "files",
+            102 => if shift { "grep" } else { "" },
+            120 => if shift { "store" } else { "" },
+            103 => "line",
+            115 => "save",
+            110 => "new",
+            119 => "close",
+            113 => "quit",
+            98 => "sidebar",
+            101 => "tree",
+            K_TAB => if shift { "prev" } else { "next" },
+            K_PGDN => "next",
+            K_PGUP => "prev",
+            _ => "",
+        }
+    } else if alt {
+        match c { 102 => "grep", 111 => "symbols", 120 => "store", _ => "" }
+    } else {
+        ""
+    }
+    if c == K_F + 2 { id = "rename" }
+    if c == K_F + 6 { id = "icons" }
+    if id.is_empty() { for x in a.exts { for b in x.keys { if b.key == k { id = b.cmd.clone() } } } }
+    if !id.is_empty() {
+        a.run(id)
+        return
+    }
+    if a.focus == .Tree {
+        a.tree_key(k)
+        return
+    }
+    if ctrl && (c == 102 || c == 114) {
+        a.run(if c == 102 { "find" } else { "replace" })
+        return
+    }
+    if a.find.on && a.find.active && a.find_key(k) { return }
+    if a.has_doc() { a.edit_key(k) }
+}
+priv fn App.edit_key(mut a: App, k: Key) needs { std.sys.Fs } {
+    let ctrl = k.m & M_CTRL != 0
+    let alt = k.m & M_ALT != 0
+    let shift = k.m & M_SHIFT != 0
+    if a.comp.on {
+        let n = a.comp.items.len()
+        if k.k == K_DOWN || k.k == K_UP {
+            a.comp.sel = (a.comp.sel + (if k.k == K_DOWN { 1 } else { n - 1 })) % n
+            a.comp.touched = true
+            return
+        }
+        // Enter solo acepta si ya se eligió algo con las flechas.
+        if k.k == K_TAB || (k.k == K_ENTER && a.comp.touched) {
+            a.take_comp()
+            return
+        }
+        if k.k == K_ESC {
+            a.comp.on = false
+            return
+        }
+    }
+    let id = if ctrl {
+        match k.k {
+            122 => if shift { "redo" } else { "undo" },
+            121 => "redo",
+            99 => "copy",
+            120 => "cut",
+            118 => "paste",
+            97 => "all",
+            100 => "dup",
+            107 => "del-line",
+            47 | 55 | 95 => "comment",
+            _ => "",
+        }
+    } else if alt {
+        match k.k { K_UP => "move-up", K_DOWN => "move-down", _ => "" }
+    } else {
+        ""
+    }
+    if !id.is_empty() {
+        a.run(id)
+        return
+    }
+    let page = umax(sub(a.layout().editor.h, 2), 1).to_i64()
+    let t = a.tab
+    let typed = false
+    if k.k == 104 && ctrl {
+        a.docs[t].backspace(true)
+    } else if is_char(k.k) {
+        if k.m != 0 { return }
+        a.docs[t].type_char(k.k)
+        typed = is_word(k.k)
+    } else {
+        let word = ctrl || alt
+        match k.k {
+            K_ENTER => a.docs[t].newline(),
+            K_TAB => if shift { a.docs[t].indent_lines(true) } else { a.tab_key() },
+            K_BACK => {
+                a.docs[t].backspace(word)
+                typed = a.comp.on
+            },
+            K_DEL => a.docs[t].delete(ctrl),
+            K_LEFT | K_RIGHT => {
+                let left = k.k == K_LEFT
+                let s = a.docs[t].sel()
+                if !shift && !ctrl && s.is_some() {
+                    let r = a.docs[t].span()
+                    a.docs[t].go(if left { r.0 } else { r.1 }, false)
+                } else {
+                    let p = a.docs[t].cur
+                    let to = if left { if word { a.docs[t].word_left(p) } else { a.docs[t].left_of(p) } } else if word { a.docs[t].word_right(p) } else { a.docs[t].right_of(p) }
+                    a.docs[t].go(to, shift)
+                }
+            },
+            K_UP => if ctrl { a.docs[t].top = sub(a.docs[t].top, 1) } else { a.docs[t].vertical(-1, shift) },
+            K_DOWN => if ctrl { a.docs[t].top = umin(a.docs[t].top + 1, a.docs[t].lines.len() - 1) } else { a.docs[t].vertical(1, shift) },
+            K_PGUP => a.docs[t].vertical(0 - page, shift),
+            K_PGDN => a.docs[t].vertical(page, shift),
+            K_HOME => if ctrl { a.docs[t].go(Pos {}, shift) } else { a.docs[t].home(shift) },
+            K_END => {
+                let p = if ctrl { a.docs[t].end() } else { Pos { l: a.docs[t].cur.l, c: a.docs[t].lines[a.docs[t].cur.l].len() } }
+                a.docs[t].go(p, shift)
+            },
+            K_ESC => {
+                a.docs[t].anchor = .None
+                a.find.on = false
+            },
+            _ => {},
+        }
+    }
+    if typed { a.suggest() } else { a.comp.on = false }
+}
+/// Un prefijo exacto de snippet se expande con Tab.
+priv fn App.tab_key(mut a: App) needs { std.sys.Fs } {
+    let t = a.tab
+    let id = a.docs[t].lang_id.clone()
+    a.load_snips(id)
+    if !a.docs[t].has_sel() {
+        if a.word_before() is .Some(wb) {
+            for s in a.snips {
+                if s.lang == id && s.prefix == wb.1 {
+                    let s = s.clone()
+                    a.insert_snip(wb.0, s)
+                    return
+                }
+            }
+        }
+    }
+    a.docs[t].tab()
+}
+priv fn App.find_step(mut a: App, up: bool, stay: bool) {
+    if !a.has_doc() { return }
+    let t = a.tab
+    let r = a.docs[t].span()
+    if a.docs[t].find(a.find.q.s, if up || stay { r.0 } else { r.1 }, up) is .Some(m) {
+        a.docs[t].go(m.0, false)
+        a.docs[t].go(m.1, true)
+    }
+}
+priv fn App.find_key(mut a: App, k: Key) -> bool {
+    match k.k {
+        K_ESC => { a.find.on = false },
+        K_TAB => {
+            a.find.replacing = true
+            a.find.in_to = !a.find.in_to
+        },
+        K_ENTER => if !a.find.in_to {
+            a.find_step(k.m & M_SHIFT != 0, false)
+        } else if k.m & (M_ALT | M_CTRL) != 0 {
+            let t = a.tab
+            a.docs[t].group()
+            let n = a.docs[t].replace_all(a.find.q.s, a.find.to.s)
+            a.docs[t].ungroup()
+            a.say("$n cambios. Ctrl+Z los deshace todos")
+        } else {
+            // Solo reemplaza si lo seleccionado es de verdad una coincidencia.
+            let s = a.docs[a.tab].sel_text()
+            let ms = matches(s, a.find.q.s)
+            if ms.len() == 1 && ms[0].0 == 0 && ms[0].1 == s.len() {
+                let to = a.find.to.s.clone()
+                a.docs[a.tab].insert(to)
+            }
+            a.find_step(false, false)
+        },
+        K_DOWN => a.find_step(false, false),
+        K_UP => a.find_step(true, false),
+        _ => {
+            if is_char(k.k) && k.m & M_CTRL != 0 && k.k != 117 && k.k != 104 && k.k != 119 {
+                a.find.active = false
+                return false
+            }
+            if a.find.in_to { let _ = a.find.to.key(k) } else if a.find.q.key(k) { a.find_step(false, true) }
+        },
+    }
+    true
+}
+priv fn App.tree_key(mut a: App, k: Key) needs { std.sys.Fs } {
+    let n = a.tree.len()
+    let i = a.tree_sel
+    let last = sub(n, 1)
+    let dir = i < n && a.tree[i].dir
+    let open = i < n && a.tree[i].open
+    match k.k {
+        K_UP => { a.tree_sel = sub(i, 1) },
+        K_DOWN => { a.tree_sel = umin(i + 1, last) },
+        K_PGUP => { a.tree_sel = sub(i, 10) },
+        K_PGDN => { a.tree_sel = umin(i + 10, last) },
+        K_HOME => { a.tree_sel = 0 },
+        K_END => { a.tree_sel = last },
+        K_ENTER => a.activate(i),
+        K_RIGHT => if dir && !open { a.toggle_dir(i) },
+        K_LEFT => if open {
+            a.toggle_dir(i)
+        } else if i < n && a.tree[i].depth > 0 {
+            let j = i
+            while j > 0 && a.tree[j].depth >= a.tree[i].depth { j -= 1 }
+            a.tree_sel = j
+        },
+        K_DEL => a.run("delete"),
+        K_ESC | K_TAB => {
+            a.focus = .Editor
+            if a.narrow() { a.side = false }
+        },
+        _ => if k.m == 0 {
+            match k.k {
+                110 | 97 => a.run("new-file"),
+                114 => a.run("rename"),
+                100 => a.run("delete"),
+                _ => {},
+            }
+        },
+    }
+}
+priv fn App.cancel(mut a: App) needs { std.sys.Fs } {
+    // Si se cancela la lista de temas, vuelve el que estaba.
+    if a.over.kind == .Pal && a.over.mode == .Themes {
+        let l = a.theme_list()
+        let w = a.want_theme.clone()
+        a.theme = a.theme_at(l.find_index { t => t.0 == w } ?? 0) ?? a.theme
+    }
+    a.over.kind = .Closed
+}
+priv fn App.overlay_key(mut a: App, k: Key) needs { std.sys.Fs } {
+    if k.k == K_ESC || (k.k == 99 && k.m == M_CTRL) {
+        a.cancel()
+        return
+    }
+    match a.over.kind {
+        .Closed => {},
+        .Pal => {
+            let n = umax(a.over.items.len(), 1)
+            if k.k == K_ENTER {
+                a.accept()
+                return
+            }
+            if k.k == K_F + 1 {
+                a.run("commands")
+                return
+            }
+            if k.k == K_DOWN || (k.k == 112 && k.m == M_CTRL) {
+                a.over.sel = (a.over.sel + 1) % n
+            } else if k.k == K_UP {
+                a.over.sel = (a.over.sel + n - 1) % n
+            } else if k.k == K_PGDN {
+                a.over.sel = umin(a.over.sel + 10, n - 1)
+            } else if k.k == K_PGUP {
+                a.over.sel = sub(a.over.sel, 10)
+            } else if a.over.input.key(k) {
+                a.filter(true)
+            }
+            a.preview()
+        },
+        .Prompt => if k.k == K_ENTER {
+            let ask = a.over.ask.clone()
+            let s = a.over.input.s.clone()
+            a.over.kind = .Closed
+            a.answer(ask, s)
+        } else {
+            let _ = a.over.input.key(k)
+        },
+        .Confirm => {
+            let n = a.over.opts.len()
+            match k.k {
+                K_LEFT | K_UP => { a.over.sel = (a.over.sel + n - 1) % n },
+                K_RIGHT | K_DOWN | K_TAB => { a.over.sel = (a.over.sel + 1) % n },
+                K_ENTER => a.pick(a.over.sel),
+                _ => {},
+            }
+        },
+    }
+}
+priv fn App.pick(mut a: App, i: u64) needs { std.sys.Fs } {
+    if i >= a.over.opts.len() { return }
+    let y = a.over.opts[i].y.clone()
+    a.over.kind = .Closed
+    a.yes(y)
+}
+
+// ---- ratón ----
+priv fn App.pos_at(a: App, x: u64, y: u64) -> Pos {
+    let e = a.text_rect()
+    let l = umin(a.docs[a.tab].top + sub(y, e.y), a.docs[a.tab].lines.len() - 1)
+    a.docs[a.tab].at_vcol(l, sub(x, e.x) + a.docs[a.tab].left)
+}
+priv fn App.hit_at(a: App, x: u64, y: u64) -> Hit {
+    let i = a.hits.len()
+    while i > 0 {
+        i -= 1
+        if a.hits[i].r.has(x, y) { return a.hits[i].h.clone() }
+    }
+    .Nothing
+}
+priv fn moved(x: u64, by: i64, top: u64) -> u64 { if by < 0 { sub(x, (0 - by).to_u64()) } else { umin(x + by.to_u64(), top) } }
+pub fn App.wheel(mut a: App, n: i64, x: u64, y: u64) needs { std.sys.Fs } {
+    match a.hit_at(x, y) {
+        .Tree(_) | .TreeBg => { a.tree_top = moved(a.tree_top, n * 3, sub(a.tree.len(), 1)) },
+        .Term => if a.term_tab < a.terms.len() { a.terms[a.term_tab].scroll(n * 3) },
+        .Item(_) | .Overlay => if a.over.kind == .Pal {
+            a.over.sel = moved(a.over.sel, n, sub(a.over.items.len(), 1))
+            a.preview()
+        },
+        .Editor | .Scroll | .Comp(_) => {
+            a.comp.on = false
+            if a.has_doc() { a.docs[a.tab].top = moved(a.docs[a.tab].top, n * 3, a.docs[a.tab].lines.len() - 1) }
+        },
+        _ => {},
+    }
+}
+pub fn App.mouse_up(mut a: App) { a.drag = .Nothing }
+pub fn App.mouse_drag(mut a: App, x: u64, y: u64) {
+    match a.drag {
+        .Editor => if a.has_doc() {
+            let e = a.text_rect()
+            // Arrastrar por fuera del borde sigue desplazando el texto.
+            if y <= e.y { a.docs[a.tab].top = sub(a.docs[a.tab].top, 1) }
+            let p = a.pos_at(x, y)
+            a.docs[a.tab].go(p, true)
+        },
+        .SideEdge => { a.side_w = clampu(x, 14, umax(a.grid.w * 2 / 3, 15)) },
+        .TermEdge => { a.term_h = clampu(sub(a.grid.h, y + 1), 4, umax(sub(a.grid.h, 8), 5)) },
+        .Scroll => a.scroll_to(y),
+        _ => {},
+    }
+}
+pub fn App.mouse_down(mut a: App, x: u64, y: u64) needs { std.sys.Fs } {
+    a.toast = ""
+    let hit = a.hit_at(x, y)
+    a.drag = hit.clone()
+    if !(hit is .Comp(_)) { a.comp.on = false }
+    match hit {
+        .Tree(i) => {
+            a.focus = .Tree
+            a.activate(i)
+        },
+        .TreeBg => { a.focus = .Tree },
+        .Tab(i) => a.go_tab(i),
+        .CloseTab(i) => a.close_tab(i, false),
+        .Term => { a.focus = .Term },
+        .TermTab(i) => {
+            a.term_tab = i
+            a.focus = .Term
+        },
+        .Item(i) => {
+            a.over.sel = i
+            a.accept()
+        },
+        .Opt(i) => a.pick(i),
+        .Outside => a.cancel(),
+        .Comp(i) => {
+            a.comp.sel = i
+            a.take_comp()
+        },
+        .Cmd(id) => a.run(id),
+        .Scroll => a.scroll_to(y),
+        .Editor => if a.has_doc() {
+            a.focus = .Editor
+            a.find.active = false
+            let p = a.pos_at(x, y)
+            let same = sub(a.now, a.click_at) < 400 && a.click_x == x && a.click_y == y
+            a.click_n = if same { a.click_n % 3 + 1 } else { 1 }
+            a.click_at = a.now
+            a.click_x = x
+            a.click_y = y
+            let t = a.tab
+            a.docs[t].go(p, false)
+            if a.click_n == 2 { a.docs[t].select_word(p) }
+            if a.click_n == 3 {
+                a.docs[t].anchor = .Some(Pos { l: p.l, c: 0 })
+                a.docs[t].cur = if p.l + 1 < a.docs[t].lines.len() { Pos { l: p.l + 1, c: 0 } } else { a.docs[t].end() }
+            }
+        },
+        _ => {},
+    }
+}
+priv fn App.scroll_to(mut a: App, y: u64) {
+    if !a.has_doc() { return }
+    let e = a.text_rect()
+    let n = a.docs[a.tab].lines.len()
+    a.docs[a.tab].top = umin(sub(n * sub(y, e.y) / umax(e.h, 1), e.h / 2), n - 1)
+}

@@ -1,0 +1,158 @@
+/// Tabla de lenguajes; es la misma de la versión en Rust.
+namespace txb
+
+pub fn specs() -> Vec<str> {
+    [
+        "text\tTexto\tPlain\ttxt log\t\t\t\t\t\t\t",
+        "rust\tRust\tCode\trs\t//\t/* */\t\"\t\tas async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return static struct super trait type unsafe use where while\tbool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize Self\ttrue false None Some Ok Err self",
+        "javascript\tJavaScript\tCode\tjs mjs cjs jsx\t//\t/* */\t\"'\t` `\tasync await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield\t\ttrue false null undefined NaN Infinity",
+        "typescript\tTypeScript\tCode\tts tsx mts cts\t//\t/* */\t\"'\t` `\tabstract any as async await break case catch class const constructor continue declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface is keyof let namespace new of private protected public readonly return satisfies set static super switch this throw try type typeof var void while yield\tstring number boolean object unknown never bigint symbol\ttrue false null undefined NaN",
+        "python\tPython\tCode\tpy pyw pyi ino.py =SConstruct\t#\t\t\"'\t\"\"\" \"\"\" ''' '''\tand as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield\tint float str bool list dict set tuple bytes object\tTrue False None self cls",
+        "go\tGo\tCode\tgo\t//\t/* */\t\"'\t` `\tbreak case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var\tbool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr any\ttrue false nil iota",
+        "c\tC\tCode\tc h\t//\t/* */\t\"'\t\tauto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while\tchar double float int long short signed unsigned void bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t\ttrue false NULL",
+        "cpp\tC++\tCode\tcpp cc cxx hpp hh hxx\t//\t/* */\t\"'\t\talignas alignof auto break case catch class concept const consteval constexpr const_cast continue co_await co_return co_yield decltype default delete do dynamic_cast else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public reinterpret_cast requires return sizeof static static_assert static_cast struct switch template this throw try typedef typename union using virtual volatile while\tchar double float int long short signed unsigned void bool size_t uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t\ttrue false nullptr NULL",
+        "arduino\tArduino\tCode\tino pde\t//\t/* */\t\"'\t\tbreak case class const continue default do else enum for if new private public return static struct switch typedef volatile while\tboolean bool byte char double float int long short signed unsigned void word String size_t uint8_t uint16_t uint32_t\ttrue false HIGH LOW INPUT OUTPUT INPUT_PULLUP LED_BUILTIN NULL",
+        "java\tJava\tCode\tjava\t//\t/* */\t\"'\t\tabstract assert break case catch class continue default do else enum extends final finally for if implements import instanceof interface native new package private protected public record return static super switch synchronized this throw throws transient try var volatile while yield\tboolean byte char double float int long short void\ttrue false null",
+        "kotlin\tKotlin\tCode\tkt kts\t//\t/* */\t\"'\t\"\"\" \"\"\"\tas break by catch class companion constructor continue data do else enum finally for fun if import in init interface internal is lateinit object open override package private protected public return sealed super suspend this throw try typealias val var when where while\t\ttrue false null it",
+        "csharp\tC#\tCode\tcs\t//\t/* */\t\"'\t\tabstract as async await base break case catch class const continue default delegate do else enum event explicit extern finally fixed for foreach get if implicit in interface internal is lock namespace new operator out override params private protected public readonly record ref return sealed set sizeof static struct switch this throw try typeof unsafe using var virtual volatile where while yield\tbool byte char decimal double float int long object sbyte short string uint ulong ushort void\ttrue false null",
+        "php\tPHP\tCode\tphp\t// #\t/* */\t\"'\t\tabstract and array as break case catch class clone const continue declare default do echo else elseif empty extends final finally fn for foreach function global if implements include include_once instanceof interface isset match namespace new or print private protected public readonly require require_once return static switch throw trait try unset use var while xor yield\tint float string bool void mixed\ttrue false null TRUE FALSE NULL",
+        "ruby\tRuby\tCode\trb rake gemspec =Gemfile =Rakefile\t#\t\t\"'\t\talias and begin break case class def do else elsif end ensure for if in module next not or redo require rescue retry return super then undef unless until when while yield attr_accessor attr_reader puts\t\ttrue false nil self",
+        "lua\tLua\tCode\tlua\t--\t--[[ ]]\t\"'\t[[ ]]\tand break do else elseif end for function goto if in local not or repeat return then until while\t\ttrue false nil self",
+        "shellscript\tShell\tCode\tsh bash zsh fish ps1 =.bashrc =.zshrc =.profile =.bash_profile\t#\t\t\"'\t\talias break case continue do done elif else esac eval exec exit export fi for function if in local read readonly return set shift source then trap unset until while cd echo\t\ttrue false",
+        "sql\tSQL\tCode\tsql\t--\t/* */\t'\"\t\tadd all alter and as asc begin between by case check column commit constraint create cross database default delete desc distinct drop else end exists foreign from full group having if in index inner insert into is join key left like limit not on or order outer primary references returning right rollback select set table then transaction trigger union unique update using values view when where with\tbigint boolean char date decimal float int integer json jsonb numeric real serial text timestamp uuid varchar\ttrue false null",
+        "swift\tSwift\tCode\tswift\t//\t/* */\t\"'\t\tas async await break case catch class continue default defer do else enum extension fileprivate final for func guard if import in init inout internal is lazy let mutating open operator override private protocol public repeat return self static struct subscript super switch throw throws try typealias var weak where while\t\ttrue false nil",
+        "dart\tDart\tCode\tdart\t//\t/* */\t\"'\t\tabstract as assert async await break case catch class const continue default do dynamic else enum export extends extension factory final finally for get if implements import in is late library mixin new on operator part required rethrow return set static super switch this throw try typedef var while with yield\tint double num bool void\ttrue false null",
+        "zig\tZig\tCode\tzig zon\t//\t\t\"'\t\talign and asm async await break catch comptime const continue defer else enum errdefer error export extern fn for if inline noalias or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable usingnamespace var volatile while\tbool f32 f64 i8 i16 i32 i64 isize u8 u16 u32 u64 usize void type anytype anyerror\ttrue false null undefined",
+        "st\tTexto estructurado (PLC)\tCode\tst scl iecst\t//\t(* *)\t'\"\t\tand array at begin by case configuration constant do else elsif end_case end_for end_function end_function_block end_if end_program end_repeat end_struct end_type end_var end_while exit for function function_block if mod not of or program repeat retain return struct then to type until var var_global var_in_out var_input var_output var_temp while xor\tbool byte word dword sint int dint lint usint uint udint real lreal time date string ton tof tp ctu ctd ctud r_trig f_trig sr rs\ttrue false",
+        "rhai\tRhai\tCode\trhai\t//\t/* */\t\"'\t` `\tas break catch const continue do else export fn for if import in let loop private return switch throw try until while\t\ttrue false this",
+        "blood\tBlood\tCode\tblood\t//\t\t\"\t\"\"\" \"\"\"\tbreak catch const continue defer derive else enum ensures errdefer extern fail fails fn for fork if impl in is layer let linear loop match move mut namespace needs priv provide pub requires return scope service shareable struct test trait try type view where while assert\tbool f32 f64 i8 i16 i32 i64 str u8 u16 u32 u64 Vec Option Result Map Set Box\ttrue false",
+        "toml\tTOML\tConf\ttoml =Cargo.lock =poetry.lock\t#\t\t\"'\t\t\t\ttrue false",
+        "yaml\tYAML\tConf\tyml yaml\t#\t\t\"'\t\t\t\ttrue false null yes no on off",
+        "ini\tConfiguración\tConf\tini cfg conf env properties editorconfig =.env =.gitignore =.gitconfig =.dockerignore =.editorconfig =.npmrc\t# ;\t\t\"'\t\t\t\ttrue false",
+        "dockerfile\tDockerfile\tCode\tdockerfile =Dockerfile =Containerfile\t#\t\t\"'\t\tFROM AS RUN CMD LABEL EXPOSE ENV ADD COPY ENTRYPOINT VOLUME USER WORKDIR ARG ONBUILD STOPSIGNAL HEALTHCHECK SHELL\t\t",
+        "makefile\tMakefile\tCode\tmk =Makefile =makefile =GNUmakefile\t#\t\t\"'\t\tifeq ifneq ifdef ifndef else endif include define endef export .PHONY\t\t",
+        "cmake\tCMake\tCode\tcmake =CMakeLists.txt\t#\t\t\"'\t\tif else elseif endif foreach endforeach while endwhile function endfunction macro endmacro set include project add_executable add_library target_link_libraries find_package\t\tON OFF TRUE FALSE",
+        "json\tJSON\tJson\tjson jsonc json5 webmanifest ipynb =.babelrc =.prettierrc =.eslintrc\t//\t/* */\t\"'\t\t\t\ttrue false null",
+        "css\tCSS\tCss\tcss\t\t/* */\t\"'\t\t\t\t",
+        "scss\tSCSS\tCss\tscss sass less\t//\t/* */\t\"'\t\t\t\t",
+        "html\tHTML\tMarkup\thtml htm xhtml astro\t\t<!-- -->\t\"'\t\t\t\t",
+        "vue\tVue\tMarkup\tvue svelte\t\t<!-- -->\t\"'\t\t\t\t",
+        "xml\tXML\tMarkup\txml svg xsl plist csproj\t\t<!-- -->\t\"'\t\t\t\t",
+        "markdown\tMarkdown\tMarkdown\tmd markdown mdx =README =LICENSE\t\t<!-- -->\t\t\t\t\t",
+        "diff\tDiff\tDiff\tdiff patch\t\t\t\t\t\t\t",
+    ]
+}
+
+pub fn icon_of(low: str, ext: str) -> Icon {
+    if low.starts_with(".env") { return Icon { glyph: 0xf013, badge: "ev", color: 0xe0c95a } }
+    match low {
+        "dockerfile" | "containerfile" | "docker-compose.yml" | "compose.yml" | ".dockerignore" => { return Icon { glyph: 0xf308, badge: "dk", color: 0x2496ed } }
+        "makefile" | "cmakelists.txt" => { return Icon { glyph: 0xe673, badge: "mk", color: 0xc98a5a } }
+        "package.json" | "package-lock.json" | ".npmrc" => { return Icon { glyph: 0xe71e, badge: "np", color: 0xe0524d } }
+        "license" | "license.txt" | "license.md" => { return Icon { glyph: 0xf084, badge: "©", color: 0xd9b44a } }
+        ".gitignore" | ".gitattributes" | ".gitconfig" | ".gitmodules" => { return Icon { glyph: 0xe702, badge: "gi", color: 0xf0644a } }
+        _ => {}
+    }
+    match ext {
+        "rs" => Icon { glyph: 0xe7a8, badge: "rs", color: 0xe58a5c },
+        "js" | "mjs" | "cjs" => Icon { glyph: 0xe781, badge: "js", color: 0xf0d44c },
+        "jsx" | "tsx" => Icon { glyph: 0xe7ba, badge: "⚛ ", color: 0x5ccfe6 },
+        "ts" | "mts" => Icon { glyph: 0xe628, badge: "ts", color: 0x4a9ae8 },
+        "py" | "pyw" | "pyi" => Icon { glyph: 0xe73c, badge: "py", color: 0x62a9e8 },
+        "go" => Icon { glyph: 0xe627, badge: "go", color: 0x4fc3dd },
+        "c" => Icon { glyph: 0xe61e, badge: "c ", color: 0x6aa5e0 },
+        "h" | "hpp" | "hh" => Icon { glyph: 0xe61e, badge: "h ", color: 0xb08be0 },
+        "cpp" | "cc" | "cxx" => Icon { glyph: 0xe61d, badge: "c+", color: 0x6aa5e0 },
+        "ino" | "pde" => Icon { glyph: 0xf34b, badge: "∞ ", color: 0x36b8bd },
+        "st" | "scl" => Icon { glyph: 0xf2db, badge: "st", color: 0x6fd08c },
+        "java" | "jar" => Icon { glyph: 0xe738, badge: "ja", color: 0xe8875a },
+        "kt" | "kts" => Icon { glyph: 0xe634, badge: "kt", color: 0xb68cf5 },
+        "cs" => Icon { glyph: 0xf031b, badge: "c#", color: 0x8fcf6a },
+        "php" => Icon { glyph: 0xe73d, badge: "ph", color: 0x9aa3e0 },
+        "rb" => Icon { glyph: 0xe739, badge: "rb", color: 0xe0605a },
+        "lua" => Icon { glyph: 0xe620, badge: "lu", color: 0x6f9df0 },
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" => Icon { glyph: 0xe795, badge: "$ ", color: 0x8fd06a },
+        "sql" | "db" | "sqlite" => Icon { glyph: 0xf1c0, badge: "db", color: 0xe0a45a },
+        "html" | "htm" => Icon { glyph: 0xe736, badge: "<>", color: 0xf07a4a },
+        "vue" => Icon { glyph: 0xe6a0, badge: "vu", color: 0x5fcf95 },
+        "svelte" => Icon { glyph: 0xe697, badge: "sv", color: 0xff6a3d },
+        "css" => Icon { glyph: 0xe749, badge: "# ", color: 0x5a9ff0 },
+        "scss" | "sass" | "less" => Icon { glyph: 0xe74b, badge: "# ", color: 0xe07aa8 },
+        "json" | "jsonc" | "webmanifest" => Icon { glyph: 0xe60b, badge: "{}", color: 0xe6cf5a },
+        "toml" => Icon { glyph: 0xe6b2, badge: "tm", color: 0xcf8a6a },
+        "yml" | "yaml" => Icon { glyph: 0xe6a8, badge: "ym", color: 0xe0707a },
+        "ini" | "cfg" | "conf" | "properties" => Icon { glyph: 0xe615, badge: "cf", color: 0x9aa8b5 },
+        "xml" | "svg" => Icon { glyph: 0xf1c5, badge: "sv", color: 0xe8a65a },
+        "md" | "markdown" | "mdx" => Icon { glyph: 0xe73e, badge: "md", color: 0x8fb8e0 },
+        "txt" | "log" => Icon { glyph: 0xf15c, badge: "tx", color: 0x9aa8b5 },
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "bmp" => Icon { glyph: 0xf1c5, badge: "im", color: 0xb58ce8 },
+        "pdf" => Icon { glyph: 0xf1c1, badge: "pd", color: 0xe8605a },
+        "zip" | "tar" | "gz" | "xz" | "7z" | "rar" | "zst" => Icon { glyph: 0xf1c6, badge: "zp", color: 0xd0a95a },
+        "lock" => Icon { glyph: 0xf023, badge: "lk", color: 0x8a97a5 },
+        "mp4" | "mkv" | "webm" | "mov" => Icon { glyph: 0xf008, badge: "vi", color: 0xe08ab0 },
+        "mp3" | "wav" | "ogg" | "flac" => Icon { glyph: 0xf001, badge: "au", color: 0x6fd0b0 },
+        "ttf" | "otf" | "woff" | "woff2" => Icon { glyph: 0xf031, badge: "Aa", color: 0xb0bac5 },
+        "swift" => Icon { glyph: 0xe755, badge: "sw", color: 0xf0744a },
+        "dart" => Icon { glyph: 0xe798, badge: "da", color: 0x4fb8e0 },
+        "zig" => Icon { glyph: 0xe6a9, badge: "zg", color: 0xf0a840 },
+        "rhai" => Icon { glyph: 0xf12e, badge: "rh", color: 0xe8b45a },
+        _ => Icon { glyph: 0xf15b, badge: "· ", color: 0x8a97a5 },
+    }
+}
+
+pub fn commands() -> Vec<Command> {
+    [
+        Command { id: "files", title: "Abrir archivo por nombre", keys: "Ctrl+P" },
+        Command { id: "commands", title: "Buscar un comando", keys: "F1" },
+        Command { id: "grep", title: "Buscar texto en todo el proyecto", keys: "Alt+F" },
+        Command { id: "symbols", title: "Ir a una función o clase de este archivo", keys: "Alt+O" },
+        Command { id: "line", title: "Ir a la línea…", keys: "Ctrl+G" },
+        Command { id: "save", title: "Guardar", keys: "Ctrl+S" },
+        Command { id: "save-as", title: "Guardar como…", keys: "" },
+        Command { id: "new", title: "Archivo nuevo sin nombre", keys: "Ctrl+N" },
+        Command { id: "new-file", title: "Crear archivo o carpeta en el explorador", keys: "" },
+        Command { id: "rename", title: "Renombrar o mover el archivo seleccionado", keys: "F2" },
+        Command { id: "close", title: "Cerrar pestaña", keys: "Ctrl+W" },
+        Command { id: "next", title: "Pestaña siguiente", keys: "Ctrl+PgDn" },
+        Command { id: "prev", title: "Pestaña anterior", keys: "Ctrl+PgUp" },
+        Command { id: "undo", title: "Deshacer", keys: "Ctrl+Z" },
+        Command { id: "redo", title: "Rehacer", keys: "Ctrl+Y" },
+        Command { id: "find", title: "Buscar en este archivo", keys: "Ctrl+F" },
+        Command { id: "replace", title: "Buscar y reemplazar", keys: "Ctrl+R" },
+        Command { id: "comment", title: "Comentar o descomentar", keys: "Ctrl+/" },
+        Command { id: "move-up", title: "Subir línea", keys: "Alt+↑" },
+        Command { id: "move-down", title: "Bajar línea", keys: "Alt+↓" },
+        Command { id: "dup", title: "Duplicar línea", keys: "Ctrl+D" },
+        Command { id: "del-line", title: "Borrar línea", keys: "Ctrl+K" },
+        Command { id: "all", title: "Seleccionar todo", keys: "Ctrl+A" },
+        Command { id: "sidebar", title: "Mostrar u ocultar el explorador", keys: "Ctrl+B" },
+        Command { id: "tree", title: "Ir al explorador", keys: "Ctrl+E" },
+        Command { id: "term", title: "Mostrar u ocultar la terminal", keys: "Ctrl+J" },
+        Command { id: "term-new", title: "Abrir otra terminal", keys: "" },
+        Command { id: "term-close", title: "Cerrar la terminal actual", keys: "" },
+        Command { id: "theme", title: "Cambiar tema de color", keys: "" },
+        Command { id: "icons", title: "Cambiar entre iconos Nerd Font e insignias", keys: "F6" },
+        Command { id: "store", title: "Extensiones: buscar e instalar de la tienda", keys: "Alt+X" },
+        Command { id: "exts", title: "Extensiones: ver y quitar las instaladas", keys: "" },
+        Command { id: "refresh", title: "Recargar explorador y Git", keys: "" },
+        Command { id: "quit", title: "Salir", keys: "Ctrl+Q" },
+    ]
+}
+
+pub struct Icon { glyph: u32, badge: str, color: u32 }
+pub struct Command { id: str, title: str, keys: str }
+
+/// Snippets incluidos, en el formato de VS Code.
+pub fn snippets_json() -> str {
+    r###"{
+  "Función": { "scope": "python", "prefix": "def", "body": ["def ${1:nombre}($2):", "\t${0:pass}"], "description": "Función" },
+  "Clase": { "scope": "python", "prefix": "class", "body": ["class ${1:Nombre}:", "\tdef __init__(self$2):", "\t\t${0:pass}"], "description": "Clase" },
+  "Principal": { "scope": "python", "prefix": "main", "body": ["if __name__ == \"__main__\":", "\t${1:main()}"], "description": "Bloque principal" },
+  "Función JS": { "scope": "javascript,typescript", "prefix": "fn", "body": ["function ${1:nombre}($2) {", "\t$0", "}"], "description": "Función" },
+  "Registro": { "scope": "javascript,typescript", "prefix": "log", "body": "console.log($1)", "description": "console.log" },
+  "Función Rust": { "scope": "rust", "prefix": "fn", "body": ["fn ${1:nombre}($2) {", "\t$0", "}"], "description": "Función" },
+  "Pruebas Rust": { "scope": "rust", "prefix": "test", "body": ["#[cfg(test)]", "mod tests {", "\tuse super::*;", "", "\t#[test]", "\tfn ${1:prueba}() {", "\t\t$0", "\t}", "}"], "description": "Módulo de pruebas" },
+  "Página": { "scope": "html", "prefix": "html5", "body": ["<!doctype html>", "<html lang=\"es\">", "<head>", "\t<meta charset=\"utf-8\">", "\t<meta name=\"viewport\" content=\"width=device-width\">", "\t<title>${1:Título}</title>", "</head>", "<body>", "\t$0", "</body>", "</html>"], "description": "Página base" },
+  "Sketch": { "scope": "arduino", "prefix": "sketch", "body": ["void setup() {", "\t${1:pinMode(LED_BUILTIN, OUTPUT);}", "}", "", "void loop() {", "\t$0", "}"], "description": "Programa base" }
+}"###
+}
