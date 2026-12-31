@@ -266,14 +266,15 @@ pub fn report(tools: Vec<Tool>, now: i64, zone: i64, width: u64) -> Vec<UseLine>
             let when = if old { "ya se reinició" } else if m.reset > 0 { "se reinicia en ${span(m.reset - now)}" } else { "" }
             out.push(UseLine { bits: [
                 UseBit { s: "  ${pad(m.label, 9)}", tone: .Text },
-                UseBit { s: std.text.repeat("█", n), tone: if pct >= 90.0 { .Bad } else if pct >= 70.0 { .Warn } else { .Accent } },
-                UseBit { s: std.text.repeat("░", size - n), tone: .Dim },
+                UseBit { s: std.text.repeat("━", n), tone: if pct >= 90.0 { .Bad } else if pct >= 70.0 { .Warn } else { .Accent } },
+                UseBit { s: std.text.repeat("─", size - n), tone: .Dim },
                 UseBit { s: " ${std.text.repeat(" ", sub(3, p.len()))}$p %  ", tone: .Text },
                 UseBit { s: when, tone: .Dim },
             ] })
         }
         if !tools[i].limits.is_empty() && now - tools[i].seen > 600 { out.push(one("  Porcentajes vistos hace ${span(now - tools[i].seen)}", .Dim)) }
         if total > 0 {
+            if !tools[i].limits.is_empty() { out.push(UseLine {}) }
             let a = one("  ", .Text)
             let b = "  "
             let c = "  "

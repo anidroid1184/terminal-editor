@@ -267,12 +267,15 @@ pub fn report(tools: &[Tool], now: i64, zone: i64, width: usize) -> Vec<Line> {
             let n = ((pct / 100.0 * size as f64).round() as usize).clamp((pct > 0.0) as usize, size);
             let tone = if pct >= 90.0 { Bad } else if pct >= 70.0 { Warn } else { Accent };
             let when = if old { "ya se reinició".into() } else if m.reset > 0 { format!("se reinicia en {}", span(m.reset - now)) } else { String::new() };
-            out.push(vec![(format!("  {}", pad(&m.label, 9)), Text), ("█".repeat(n), tone), ("░".repeat(size - n), Dim), (format!(" {:>3} %  ", pct.round()), Text), (when, Dim)]);
+            out.push(vec![(format!("  {}", pad(&m.label, 9)), Text), ("━".repeat(n), tone), ("─".repeat(size - n), Dim), (format!(" {:>3} %  ", pct.round()), Text), (when, Dim)]);
         }
         if !x.limits.is_empty() && now - x.seen > 600 {
             out.push(line(&format!("  Porcentajes vistos hace {}", span(now - x.seen)), Dim));
         }
         if sum > 0 {
+            if !x.limits.is_empty() {
+                out.push(vec![]);
+            }
             let top = *days.iter().max().unwrap_or(&1);
             let (mut a, mut b, mut c) = (vec![("  ".to_string(), Text)], "  ".to_string(), "  ".to_string());
             let today = (now + zone).div_euclid(86_400);

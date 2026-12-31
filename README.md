@@ -2,7 +2,7 @@
 
 Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto, extensiones de la tienda y el uso semanal de tus herramientas de IA.
 
-![Un archivo de Rust abierto en tx, con el explorador a la izquierda](docs/captura.png)
+![Un archivo de Rust abierto en tx, con el explorador a la izquierda y la terminal abajo](docs/capturas/editor.png)
 
 Hay dos versiones que hacen lo mismo:
 
@@ -48,6 +48,10 @@ tx main.py:20      # abre un archivo en la línea 20
 
 En la versión de Blood el comando es `txb`; lo demás es igual.
 
+La pantalla de inicio de la versión en Blood, con los atajos principales:
+
+![Pantalla de inicio de txb con la lista de atajos](docs/capturas/blood.png)
+
 | Atajo | Qué hace |
 | --- | --- |
 | Ctrl+P | Abrir un archivo por su nombre |
@@ -64,6 +68,18 @@ En la versión de Blood el comando es `txb`; lo demás es igual.
 
 Los logos necesitan que tu terminal use una [Nerd Font](https://www.nerdfonts.com). Sin ella, tx muestra insignias de color.
 
+### Buscar en el proyecto
+
+**Alt+F** busca en todos los archivos mientras escribes. Enter abre el resultado en su línea.
+
+![Resultados de buscar la palabra temperatura en todo el proyecto](docs/capturas/buscar.png)
+
+### Comandos
+
+**F1** encuentra cualquier acción por su nombre y recuerda su atajo.
+
+![Lista de comandos filtrada por la palabra term](docs/capturas/comandos.png)
+
 ## Extensiones
 
 **Alt+X** busca e instala desde [Open VSX](https://open-vsx.org), la tienda abierta con el mismo formato de VS Code. También se puede desde la línea de comandos:
@@ -74,7 +90,13 @@ tx ext instalar dracula-theme.theme-dracula
 tx ext instalar archivo.vsix
 ```
 
+![Búsqueda de dracula en la tienda, con autor y descargas](docs/capturas/extensiones.png)
+
 tx aprovecha los **temas, lenguajes (colores) y snippets**. Los que ya tienes en `~/.vscode/extensions` aparecen solos. Las extensiones que son programas en JavaScript necesitan VS Code; tx avisa y no las instala.
+
+Los temas se prueban al recorrer la lista con las flechas, antes de elegir. Este es Papel, el claro que viene incluido:
+
+![El editor con el tema claro Papel](docs/capturas/temas.png)
 
 No usa la tienda de Microsoft porque sus términos solo la permiten en productos de Microsoft.
 
@@ -96,11 +118,9 @@ Funciones disponibles: `text`, `set_text`, `selection`, `replace_selection`, `fi
 
 **Alt+U** muestra cuánto has usado cada herramienta en los últimos 7 días: tokens por día, modelos y límites del plan. Lo mismo sale en la línea de comandos con `tx uso`.
 
-```
-Codex        30 mil tokens en 7 días, más 160 mil de caché
-  Semana   ███████████████████░░░░░  78 %  se reinicia en 3 días 11 h
-  5 horas  ███░░░░░░░░░░░░░░░░░░░░░  12 %  se reinicia en 1 h 57 min
-```
+![Uso semanal de Claude Code, Codex, Gemini CLI y Cursor, con datos de ejemplo](docs/capturas/uso.png)
+
+*Datos de ejemplo.*
 
 | Herramienta | Tokens por día | Límites del plan | De dónde sale |
 | --- | --- | --- | --- |
