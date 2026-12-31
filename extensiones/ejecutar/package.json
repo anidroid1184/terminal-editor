@@ -1,0 +1,11 @@
+{
+  "name": "ejecutar",
+  "displayName": "Ejecutar archivo",
+  "description": "F5 guarda y corre el archivo abierto en la terminal",
+  "version": "1.0.0",
+  "main": "main.rhai",
+  "contributes": {
+    "commands": [{ "command": "ejecutar.archivo", "title": "Ejecutar el archivo abierto" }],
+    "keybindings": [{ "key": "f5", "command": "ejecutar.archivo" }]
+  }
+}

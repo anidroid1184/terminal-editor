@@ -1,0 +1,15 @@
+:root {
+  --fondo: #10222a;
+  --alerta: #ff7a59;
+}
+
+body {
+  margin: 0;
+  background: var(--fondo);
+  font: 16px/1.5 system-ui, sans-serif;
+}
+
+.lecturas li.alerta {
+  color: var(--alerta);
+  font-weight: 700;
+}

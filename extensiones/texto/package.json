@@ -1,0 +1,17 @@
+{
+  "name": "texto",
+  "displayName": "Herramientas de texto",
+  "description": "Ordenar, limpiar y transformar la selección",
+  "version": "1.0.0",
+  "main": "main.rhai",
+  "contributes": {
+    "commands": [
+      { "command": "texto.ordenar", "title": "Texto: ordenar líneas" },
+      { "command": "texto.sin-repetidas", "title": "Texto: quitar líneas repetidas" },
+      { "command": "texto.mayusculas", "title": "Texto: pasar a MAYÚSCULAS" },
+      { "command": "texto.minusculas", "title": "Texto: pasar a minúsculas" },
+      { "command": "texto.limpiar", "title": "Texto: quitar espacios al final de cada línea" },
+      { "command": "texto.contar", "title": "Texto: contar palabras y líneas" }
+    ]
+  }
+}

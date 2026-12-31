@@ -1,0 +1,11 @@
+{
+  "Función": { "scope": "python", "prefix": "def", "body": ["def ${1:nombre}($2):", "\t${0:pass}"], "description": "Función" },
+  "Clase": { "scope": "python", "prefix": "class", "body": ["class ${1:Nombre}:", "\tdef __init__(self$2):", "\t\t${0:pass}"], "description": "Clase" },
+  "Principal": { "scope": "python", "prefix": "main", "body": ["if __name__ == \"__main__\":", "\t${1:main()}"], "description": "Bloque principal" },
+  "Función JS": { "scope": "javascript,typescript", "prefix": "fn", "body": ["function ${1:nombre}($2) {", "\t$0", "}"], "description": "Función" },
+  "Registro": { "scope": "javascript,typescript", "prefix": "log", "body": "console.log($1)", "description": "console.log" },
+  "Función Rust": { "scope": "rust", "prefix": "fn", "body": ["fn ${1:nombre}($2) {", "\t$0", "}"], "description": "Función" },
+  "Pruebas Rust": { "scope": "rust", "prefix": "test", "body": ["#[cfg(test)]", "mod tests {", "\tuse super::*;", "", "\t#[test]", "\tfn ${1:prueba}() {", "\t\t$0", "\t}", "}"], "description": "Módulo de pruebas" },
+  "Página": { "scope": "html", "prefix": "html5", "body": ["<!doctype html>", "<html lang=\"es\">", "<head>", "\t<meta charset=\"utf-8\">", "\t<meta name=\"viewport\" content=\"width=device-width\">", "\t<title>${1:Título}</title>", "</head>", "<body>", "\t$0", "</body>", "</html>"], "description": "Página base" },
+  "Sketch": { "scope": "arduino", "prefix": "sketch", "body": ["void setup() {", "\t${1:pinMode(LED_BUILTIN, OUTPUT);}", "}", "", "void loop() {", "\t$0", "}"], "description": "Programa base" }
+}

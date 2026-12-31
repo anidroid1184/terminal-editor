@@ -1,0 +1,16 @@
+{
+  "name": "snippets",
+  "displayName": "Snippets básicos",
+  "description": "Plantillas cortas para los lenguajes más usados",
+  "version": "1.0.0",
+  "contributes": {
+    "snippets": [
+      { "language": "python", "path": "snippets.json" },
+      { "language": "javascript", "path": "snippets.json" },
+      { "language": "typescript", "path": "snippets.json" },
+      { "language": "rust", "path": "snippets.json" },
+      { "language": "html", "path": "snippets.json" },
+      { "language": "arduino", "path": "snippets.json" }
+    ]
+  }
+}

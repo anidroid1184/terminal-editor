@@ -1,0 +1,41 @@
+name: Compilar
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: write
+env:
+  # La configuración local usa el enlazador que trae Rust; sirve igual aquí.
+  CARGO_TERM_COLOR: always
+jobs:
+  binarios:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, probar: true }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, probar: true, ext: .exe }
+          - { os: macos-latest, target: aarch64-apple-darwin, probar: true }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - if: matrix.probar
+        run: cargo test
+      - run: cargo build --release --target ${{ matrix.target }}
+      - if: matrix.probar
+        run: ./target/${{ matrix.target }}/release/tx${{ matrix.ext }} --version
+      - if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/${{ matrix.target }}/release/tx${{ matrix.ext }} tx-${{ matrix.target }}${{ matrix.ext }}
+          gh release create "$GITHUB_REF_NAME" --title "tx $GITHUB_REF_NAME" --notes "Ver el README para instalarlo." 2>/dev/null || true
+          for i in 1 2 3; do gh release upload "$GITHUB_REF_NAME" tx-${{ matrix.target }}* --clobber && exit 0; sleep 5; done; exit 1

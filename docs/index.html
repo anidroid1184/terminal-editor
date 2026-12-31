@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Editor de terminal tx</title>
+<meta name="claude:search" content="Demo de tx, un editor de código para la terminal hecho en Rust, corriendo en el navegador. Se abre, edita y busca en un proyecto de ejemplo con explorador de archivos, iconos, colores por lenguaje, paleta de comandos, temas y una terminal simulada. Pantalla oscura de texto, parecida a VS Code dentro de una consola.">
+<meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,700;1,400&display=swap">
+<style>
+@font-face{font-family:Iconos;src:url(iconos.woff2) format("woff2")}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overscroll-behavior:none}
+body{color-scheme:dark;background:#0b1419;color:#d3dfe4;font:15px/1.4 "JetBrains Mono",monospace;display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+header{display:flex;gap:4px 14px;align-items:baseline;flex-wrap:wrap;padding:8px 12px;font-size:13px;color:#8fa9b5}
+h1{font-size:15px;margin:0;color:#4fd1b5}
+#caja{flex:1;min-height:0;position:relative;background:#0f1a20}
+canvas{display:block;touch-action:none;cursor:text}
+#tecla{position:absolute;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;resize:none;font-size:16px}
+nav{display:flex;gap:6px;padding:7px 8px;overflow-x:auto;scrollbar-width:none;flex:none}
+nav button{flex:none;min-width:44px;height:44px;padding:0 12px;border:0;border-radius:6px;background:#1b2f38;color:#d3dfe4;font:inherit;font-size:14px;touch-action:manipulation}
+nav button.p{background:#4fd1b5;color:#06201a;font-weight:700}
+nav button:focus-visible{outline:2px solid #f2d27c}
+#error{position:absolute;inset:0;display:none;place-items:center;padding:24px;text-align:center}
+</style>
+</head>
+<body>
+<header><h1>tx</h1><span>Demo: terminal simulada, nada se guarda</span></header>
+<div id="caja"><canvas id="c" aria-label="Editor"></canvas><textarea id="tecla" aria-label="Entrada de texto" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea><div id="error"></div></div>
+<nav aria-label="Acciones y teclas"></nav>
+<script>
+{
+const $ = id => document.getElementById(id);
+const caja = $('caja'), cv = $('c'), ctx = cv.getContext('2d'), ta = $('tecla'), nav = document.querySelector('nav');
+const touch = matchMedia('(pointer:coarse)').matches;
+const FS = touch ? 13 : 15, LH = Math.round(FS * 1.42);
+const FONT = 'px "JetBrains Mono",Iconos,ui-monospace,Menlo,Consolas,monospace';
+let x, cw = 8, dpr = 1, cols = 80, rows = 24, cursor = null, pend = false;
+const KEYS = {Enter:0,Tab:1,Escape:2,Backspace:3,Delete:4,ArrowUp:5,ArrowDown:6,ArrowLeft:7,ArrowRight:8,Home:9,End:10,PageUp:11,PageDown:12};
+const hex = n => '#' + n.toString(16).padStart(6, '0');
+
+function paint() {
+  pend = false;
+  const p = x.tx_frame() >> 2, m = new Uint32Array(x.memory.buffer);
+  const w = m[p], h = m[p + 1], accent = hex(m[p + 5]);
+  cursor = m[p + 2] === 0xffffffff ? null : [m[p + 2], m[p + 3]];
+  document.body.style.background = hex(m[p + 4]);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.textBaseline = 'middle';
+  let font = -1;
+  for (let y = 0; y < h; y++) {
+    // Los fondos van primero, en tramos, para no dejar costuras entre celdas.
+    for (let a = 0; a < w;) {
+      const c = m[p + 6 + (y * w + a) * 4 + 2];
+      let b = a + 1;
+      while (b < w && m[p + 6 + (y * w + b) * 4 + 2] === c) b++;
+      ctx.fillStyle = hex(c);
+      ctx.fillRect(a * cw - .5, y * LH, (b - a) * cw + 1, LH);
+      a = b;
+    }
+    for (let i = 0; i < w; i++) {
+      const o = p + 6 + (y * w + i) * 4, ch = m[o], at = m[o + 3];
+      if (ch === 0 || ch === 32) continue;
+      ctx.fillStyle = hex(m[o + 1]);
+      // Las barras se dibujan a mano para que queden continuas.
+      if (ch === 0x2502) { ctx.fillRect(i * cw + cw / 2, y * LH, 1, LH); continue; }
+      if (ch === 0x2595) { ctx.fillRect(i * cw + cw - 1, y * LH, 1, LH); continue; }
+      if (ch === 0x2590) { ctx.fillRect(i * cw + cw / 2, y * LH, cw / 2, LH); continue; }
+      if (ch === 0x258e) { ctx.fillRect(i * cw, y * LH, 2, LH); continue; }
+      if (ch === 0x2594) { ctx.fillRect(i * cw, y * LH, cw + .5, 2); continue; }
+      if (ch === 0x2500) { ctx.fillRect(i * cw, y * LH + LH / 2, cw + .5, 1); continue; }
+      if (font !== (at & 3)) { font = at & 3; ctx.font = (font & 2 ? 'italic ' : '') + (font & 1 ? '700 ' : '') + FS + FONT; }
+      ctx.fillText(String.fromCodePoint(ch), i * cw, y * LH + LH / 2 + 1);
+      if (at & 4) ctx.fillRect(i * cw, y * LH + LH - 2, cw, 1);
+    }
+  }
+  if (cursor) {
+    ctx.fillStyle = accent;
+    ctx.fillRect(cursor[0] * cw, cursor[1] * LH + 1, 2, LH - 2);
+    ta.style.transform = `translate(${Math.min(cursor[0] * cw, caja.clientWidth - 20)}px,${cursor[1] * LH}px)`;
+  }
+}
+const draw = () => { if (!pend) { pend = true; requestAnimationFrame(paint); } };
+
+function size() {
+  dpr = devicePixelRatio || 1;
+  ctx.font = FS + FONT;
+  cw = ctx.measureText('M'.repeat(50)).width / 50;
+  const W = caja.clientWidth, H = caja.clientHeight;
+  cols = Math.max(24, Math.floor(W / cw)); rows = Math.max(8, Math.floor(H / LH));
+  cv.width = W * dpr; cv.height = H * dpr;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+}
+function send(k, m) { x.tx_key(k, m); draw(); }
+function paste(s) {
+  const b = new TextEncoder().encode(s);
+  new Uint8Array(x.memory.buffer, x.tx_buf(b.length), b.length).set(b);
+  x.tx_paste(); draw();
+}
+
+// Teclado físico: combinaciones y teclas especiales.
+const PAD = '........';
+let prev = PAD;
+const reset = () => { ta.value = prev = PAD; ta.setSelectionRange(PAD.length, PAD.length); };
+ta.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const m = (e.shiftKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.ctrlKey || e.metaKey ? 4 : 0);
+  let k = KEYS[e.key];
+  if (k === undefined && /^F\d+$/.test(e.key)) k = 20 + +e.key.slice(1);
+  if (k !== undefined) { e.preventDefault(); reset(); return send(0x110000 + k, m); }
+  if (e.key.length === 1 && m & 6 && !e.getModifierState('AltGraph')) {
+    if (m & 4 && e.key.toLowerCase() === 'v') return;
+    e.preventDefault(); send(e.key.codePointAt(0), m);
+  }
+});
+// Teclado del celular: se compara el texto, porque no manda teclas sueltas.
+ta.addEventListener('input', e => {
+  const a = [...prev], b = [...ta.value];
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  for (let j = i; j < a.length; j++) x.tx_key(0x110003, 0);
+  for (const c of b.slice(i)) x.tx_key(c === '\n' ? 0x110000 : c.codePointAt(0), 0);
+  prev = ta.value;
+  if (!e.isComposing && (b.length > 200 || b.length < 4)) reset();
+  draw();
+});
+ta.addEventListener('paste', e => { e.preventDefault(); paste(e.clipboardData.getData('text')); });
+
+const cell = e => { const r = cv.getBoundingClientRect(); return [Math.max(0, Math.min(cols - 1, Math.floor((e.clientX - r.left) / cw))), Math.max(0, Math.min(rows - 1, Math.floor((e.clientY - r.top) / LH)))]; };
+const mouse = (k, c) => { x.tx_mouse(k, c[0], c[1], performance.now()); draw(); };
+let down = null;
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault(); cv.setPointerCapture(e.pointerId);
+  down = { y: e.clientY, x: e.clientX, c: cell(e), touch: e.pointerType === 'touch', moved: false };
+  if (!down.touch) { ta.focus({ preventScroll: true }); mouse(0, down.c); }
+});
+cv.addEventListener('pointermove', e => {
+  if (!down) return;
+  if (!down.touch) return mouse(1, cell(e));
+  if (Math.abs(e.clientX - down.x) > 9) down.moved = true;
+  // Con el dedo, arrastrar desplaza lo que haya debajo.
+  while (Math.abs(e.clientY - down.y) > LH * 1.5) {
+    const s = Math.sign(e.clientY - down.y);
+    down.moved = true; down.y += s * LH * 1.5; mouse(s > 0 ? 3 : 4, down.c);
+  }
+});
+cv.addEventListener('pointerup', () => {
+  if (!down) return;
+  const d = down; down = null;
+  if (!d.touch) return mouse(2, d.c);
+  if (d.moved) return;
+  // El teclado del celular solo sube si ya se estaba escribiendo ahí.
+  const had = cursor;
+  x.tx_mouse(0, d.c[0], d.c[1], performance.now()); x.tx_mouse(2, d.c[0], d.c[1], performance.now());
+  paint();
+  if (had && cursor) { reset(); ta.focus({ preventScroll: true }); } else ta.blur();
+});
+cv.addEventListener('pointercancel', () => { down = null; });
+cv.addEventListener('wheel', e => { e.preventDefault(); mouse(e.deltaY < 0 ? 3 : 4, cell(e)); }, { passive: false });
+
+const acts = [['Archivos', 2], ['Comandos', 1, 'p'], ['Abrir', 0], ['Buscar', 7], ['Terminal', 3], ['Tema', 6], ['Guardar', 4], ['Deshacer', 5]];
+const keys = [['Esc', 2], ['Tab', 1], ['↑', 5], ['↓', 6], ['←', 7], ['→', 8]];
+const add = (t, cls, f) => { const b = document.createElement('button'); b.textContent = t; b.className = cls || ''; b.onpointerdown = e => e.preventDefault(); b.onclick = f; nav.append(b); };
+for (const [t, i, c] of acts) add(t, c, () => { x.tx_run(i); paint(); if (cursor) { reset(); ta.focus({ preventScroll: true }); } });
+if (touch) for (const [t, k] of keys) add(t, '', () => send(0x110000 + k, 0));
+
+const env = { js_copy: (p, n) => { const s = new TextDecoder().decode(new Uint8Array(x.memory.buffer, p, n)); navigator.clipboard?.writeText(s).catch(() => {}); } };
+(async () => {
+  try {
+    const [bin] = await Promise.all([
+      fetch('tx.wasm').then(r => { if (!r.ok) throw new Error('tx.wasm ' + r.status); return r.arrayBuffer(); }),
+      // Sin la fuente, la demo sigue: solo cambian las letras.
+      Promise.race([Promise.allSettled([document.fonts.load('15px "JetBrains Mono"'), document.fonts.load('700 15px "JetBrains Mono"'), document.fonts.load('italic 15px "JetBrains Mono"'), document.fonts.load('15px Iconos', '\ue7a8')]), new Promise(r => setTimeout(r, 2500))])
+    ]);
+    x = (await WebAssembly.instantiate(bin, { env })).instance.exports;
+    size(); x.tx_init(cols, rows); reset(); draw();
+    if (!touch) ta.focus({ preventScroll: true });
+    new ResizeObserver(() => { size(); x.tx_resize(cols, rows); paint(); }).observe(caja);
+  } catch (e) {
+    $('error').style.display = 'grid';
+    $('error').textContent = 'No se pudo cargar el editor (' + e.message + '). Recarga la página.';
+  }
+})();
+}
+</script>
+</body>
+</html>

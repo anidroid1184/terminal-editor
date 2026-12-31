@@ -1,0 +1,25 @@
+[package]
+name = "tx"
+version = "0.1.0"
+edition = "2021"
+description = "Editor de código para la terminal: explorador, colores, terminal integrada y extensiones"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-width = "0.2"
+vt100 = "0.16"
+rhai = { version = "1", default-features = false, features = ["std", "no_time", "no_module"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossterm = "0.29"
+portable-pty = "0.9"
+ignore = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
