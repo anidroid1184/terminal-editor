@@ -259,6 +259,10 @@ Time to the first screen, measured with `--medir` on a Linux test machine:
 
 Measure it on your computer with `tx --medir file` or `txb --medir file`.
 
+## Contributing and security
+
+Every change goes through a pull request with automatic checks: commit messages, versions, secrets, vulnerable packages and code analysis. [CONTRIBUTING.md](CONTRIBUTING.md) explains the rules and [SECURITY.md](SECURITY.md) how to report a vulnerability.
+
 ## Roadmap
 
 - **Design:** more built-in themes, better visual details and a start screen with recent projects.
