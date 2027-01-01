@@ -38,6 +38,9 @@ impl Term {
         }
         self.tail = all[all.len().saturating_sub(3)..].to_vec();
     }
+    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        self.shell.cwd()
+    }
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let s = (cols.max(4) as u16, rows.max(2) as u16);
         if s != self.size {

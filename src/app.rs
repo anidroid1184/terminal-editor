@@ -119,6 +119,8 @@ pub enum Do {
     Theme(usize),
     Install(String),
     Remove(PathBuf, String),
+    /// Respuesta a una lista que mostró una extensión.
+    Reply(usize),
     None,
 }
 pub struct Item {
@@ -134,6 +136,8 @@ pub enum Mode {
     Themes,
     Store,
     Exts,
+    /// Lista que puso una extensión.
+    Ask,
 }
 pub struct Pal {
     pub input: Input,
@@ -142,12 +146,16 @@ pub struct Pal {
     pub items: Vec<Item>,
     pub mode: Mode,
     pub busy: bool,
+    /// Solo en `Ask`: la pregunta y todas sus opciones.
+    pub title: String,
+    pub all: Vec<(String, String)>,
 }
 #[derive(Clone)]
 pub enum Ask {
     SaveAs(usize),
     NewFile(PathBuf),
     Rename(PathBuf),
+    Js(u64),
 }
 #[derive(Clone)]
 pub enum Yes {
@@ -160,13 +168,15 @@ pub enum Yes {
     Overwrite(usize),
     Reload(usize),
     Connect,
+    Js(u64, usize),
     No,
 }
 pub enum Overlay {
     Pal(Pal),
     Prompt { title: String, hint: String, input: Input, ask: Ask },
-    /// Uso de IA: las líneas (o nada mientras se calculan), si falta conectar Claude Code y desde dónde se ve.
-    Usage { lines: Option<Vec<crate::uso::Line>>, connect: bool, top: usize },
+    /// Panel para leer: el uso de IA o la ayuda de una extensión. Las líneas (o nada mientras
+    /// se calculan), si falta conectar Claude Code y desde dónde se ve.
+    Usage { title: String, lines: Option<Vec<crate::uso::Line>>, connect: bool, top: usize },
     Confirm { title: String, text: String, opts: Vec<(String, Yes)>, sel: usize },
 }
 #[derive(Default)]
@@ -177,9 +187,21 @@ pub struct Find {
     pub in_to: bool,
     pub active: bool,
 }
+#[derive(Clone)]
+pub enum Put {
+    Word,
+    Snip(Snip),
+    Ext(crate::js::Offer),
+}
+#[derive(Clone)]
+pub struct CompItem {
+    pub label: String,
+    pub kind: String,
+    pub put: Put,
+}
 pub struct Comp {
     pub from: Pos,
-    pub items: Vec<(String, &'static str, Option<Snip>)>,
+    pub items: Vec<CompItem>,
     pub sel: usize,
     pub touched: bool,
 }
@@ -223,8 +245,26 @@ pub static COMMANDS: &[Command] = &[
     c("term-close", "Cerrar la terminal actual", ""),
     c("theme", "Cambiar tema de color", ""),
     c("icons", "Cambiar entre iconos Nerd Font e insignias", "F6"),
+    c("fix", "Arreglos rápidos para este punto", "Alt+Enter"),
+    c("format", "Dar formato al archivo", "Alt+Shift+F"),
+    c("autoformat", "Dar formato al guardar: activar o quitar", ""),
+    c("hover", "Mostrar qué es lo que está bajo el cursor", "Alt+I"),
+    c("def", "Ir a la definición", "F12"),
+    c("refs", "Buscar dónde se usa", "Shift+F12"),
+    c("impl", "Ir a la implementación", ""),
+    c("type", "Ir al tipo", ""),
+    c("rename-symbol", "Cambiar este nombre en todo el proyecto", "Alt+R"),
+    c("problems", "Ver errores y avisos", "Alt+P"),
+    c("next-problem", "Ir al siguiente problema", "F8"),
+    c("follow", "Explorador: seguir la carpeta de la terminal o quedarse quieto", ""),
     c("store", "Extensiones: buscar e instalar de la tienda", "Alt+X"),
     c("exts", "Extensiones: ver y quitar las instaladas", ""),
+    c("ext-reply", "Extensiones: responder al último aviso", "Alt+M"),
+    c("ext-bar", "Extensiones: botones de la barra", ""),
+    c("ext-settings", "Extensiones: abrir su configuración (settings.json)", ""),
+    c("ext-trust", "Extensiones: confiar en esta carpeta", ""),
+    c("ext-log", "Extensiones: ver su registro", ""),
+    c("ext-restart", "Extensiones: reiniciar las de JavaScript", ""),
     c("usage", "Uso de IA: Claude Code, Codex, Gemini y Cursor", "Alt+U"),
     c("usage-claude", "Uso de IA: conectar Claude Code para ver tus límites", ""),
     c("refresh", "Recargar explorador y Git", ""),
@@ -272,7 +312,10 @@ pub struct App {
     pub quit: bool,
     pub nerd: bool,
     pub boot: Option<f64>,
-    clip: String,
+    pub clip: String,
+    pub js: crate::js::Js,
+    /// El explorador sigue a la terminal cuando allí se cambia de carpeta.
+    pub follow_cd: bool,
     /// Milisegundos, los pone el bucle principal.
     pub now: u64,
     click: (u64, usize, usize, u8),
@@ -291,7 +334,7 @@ impl App {
             side_w: 30, term_open: false, term_h: 0, terms: vec![], term_tab: 0, term_next: 1, overlay: None, find: None, comp: None,
             theme, exts: vec![], exts_ready: false, want_theme: want, scripts: None, snips: HashMap::new(), files: vec![], indexed: false,
             grep: (0, vec![]), store: (0, Ok(vec![])), installing: false, git: HashMap::new(), git_dirs: HashSet::new(), branch: String::new(), hits: vec![], toast: None, quit: false,
-            nerd: cfg["nerdFont"].as_bool().unwrap_or(false), boot: None, clip: String::new(), now: 0, click: (0, 0, 0, 0), drag: None, term_dirty: false,
+            nerd: cfg["nerdFont"].as_bool().unwrap_or(false), boot: None, clip: String::new(), js: Default::default(), follow_cd: cfg["followTerminal"].as_bool().unwrap_or(true), now: 0, click: (0, 0, 0, 0), drag: None, term_dirty: false,
         };
         a.grid.resize(w, h);
         if a.side {
@@ -305,7 +348,7 @@ impl App {
         self.host.git(&self.root);
     }
     fn save_cfg(&self) {
-        let v = json!({ "theme": self.theme.name, "themeColors": self.theme.to_json(), "nerdFont": self.nerd, "sidebar": self.side });
+        let v = json!({ "theme": self.theme.name, "themeColors": self.theme.to_json(), "nerdFont": self.nerd, "sidebar": self.side, "followTerminal": self.follow_cd });
         self.host.save_config(&serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     pub fn say(&mut self, s: impl Into<String>) {
@@ -404,6 +447,37 @@ impl App {
         self.host.git(&self.root);
         self.check_disk();
     }
+    /// Si en la terminal se cambió de carpeta con `cd`, el explorador va detrás.
+    pub fn follow_term(&mut self) {
+        if !self.follow_cd || !self.term_open {
+            return;
+        }
+        let Some(d) = self.terms.get(self.term_tab).and_then(|t| t.cwd()) else { return };
+        if d != self.root && !self.host.same(&d, &self.root) && self.host.is_dir(&d) {
+            self.set_root(d);
+        }
+    }
+    /// Cambia la carpeta del editor. Los archivos abiertos se quedan como están.
+    pub fn set_root(&mut self, d: PathBuf) {
+        self.expanded.insert(d.clone());
+        self.root = d;
+        (self.tree_sel, self.tree_top) = (0, 0);
+        self.tree.clear();
+        if self.side {
+            self.rebuild_tree();
+        }
+        self.git.clear();
+        self.git_dirs.clear();
+        self.branch.clear();
+        self.files.clear();
+        self.indexed = false;
+        self.host.git(&self.root);
+        if matches!(&self.overlay, Some(Overlay::Pal(Pal { mode: Mode::Any, .. }))) {
+            self.host.index(&self.root);
+            self.filter(false);
+        }
+        self.js_root();
+    }
     /// Trae los cambios hechos por fuera en archivos que aquí no se han tocado.
     pub fn check_disk(&mut self) {
         for i in 0..self.docs.len() {
@@ -469,7 +543,7 @@ impl App {
         }
         true
     }
-    fn go_tab(&mut self, i: usize) {
+    pub fn go_tab(&mut self, i: usize) {
         if i < self.docs.len() {
             self.tab = i;
             self.focus = Focus::Editor;
@@ -494,7 +568,7 @@ impl App {
     fn confirm(&mut self, title: &str, text: String, opts: Vec<(&str, Yes)>) {
         self.overlay = Some(Overlay::Confirm { title: title.into(), text, opts: opts.into_iter().map(|(a, b)| (a.into(), b)).collect(), sel: 0 });
     }
-    fn prompt(&mut self, title: &str, hint: &str, s: &str, ask: Ask) {
+    pub fn prompt(&mut self, title: &str, hint: &str, s: &str, ask: Ask) {
         self.overlay = Some(Overlay::Prompt { title: title.into(), hint: hint.into(), input: Input::new(s), ask });
     }
     pub fn save(&mut self, i: usize, force: bool) -> bool {
@@ -528,17 +602,22 @@ impl App {
             self.reveal(&p);
         }
         self.host.git(&self.root);
+        self.js_saved(&p);
         if !matches!(self.toast, Some((_, true))) {
             self.say(format!("Guardado {}", self.rel(&p)));
         }
         true
     }
     fn answer(&mut self, ask: Ask, s: &str) {
+        if let Ask::Js(rid) = ask {
+            return self.js_reply(rid, json!(s));
+        }
         let s = s.trim();
         if s.is_empty() {
             return;
         }
         match ask {
+            Ask::Js(_) => {}
             Ask::SaveAs(i) => {
                 let p = self.root.join(s);
                 if self.host.exists(&p) {
@@ -607,6 +686,7 @@ impl App {
     fn yes(&mut self, y: Yes) {
         match y {
             Yes::No => {}
+            Yes::Js(rid, i) => self.js_reply(rid, json!(i)),
             Yes::SaveClose(i) => {
                 if self.save(i, false) {
                     self.close_tab(i, true);
@@ -695,6 +775,8 @@ impl App {
                 }
                 self.term_dirty = true;
             }
+            Msg::Js(g, v) => self.js_msg(g, v),
+            Msg::JsEnd(g) => self.js_end(g),
             Msg::Git(b, v) => {
                 self.branch = b;
                 self.git_dirs.clear();
@@ -758,6 +840,7 @@ impl App {
                     x.register_langs();
                 }
                 self.docs.iter_mut().for_each(Doc::refresh_lang);
+                self.js_start(false);
                 // Si el tema venía de una extensión, tomar su versión más nueva.
                 if !self.want_theme.is_empty() && !theme::builtins().iter().any(|t| t.name == self.want_theme) {
                     let w = self.want_theme.clone();
@@ -772,10 +855,15 @@ impl App {
     // ---- paleta ----
     fn palette(&mut self, s: &str, mode: Mode) {
         self.comp = None;
-        self.overlay = Some(Overlay::Pal(Pal { input: Input::new(s), sel: 0, top: 0, items: vec![], mode, busy: false }));
+        self.overlay = Some(Overlay::Pal(Pal { input: Input::new(s), sel: 0, top: 0, items: vec![], mode, busy: false, title: String::new(), all: vec![] }));
         if mode == Mode::Any {
             self.host.index(&self.root);
         }
+        self.filter(true);
+    }
+    /// Lista con las opciones que puso una extensión.
+    pub fn ask_list(&mut self, title: String, all: Vec<(String, String)>) {
+        self.overlay = Some(Overlay::Pal(Pal { input: Input::new(""), sel: 0, top: 0, items: vec![], mode: Mode::Ask, busy: false, title, all }));
         self.filter(true);
     }
     fn filter(&mut self, typed: bool) {
@@ -784,7 +872,16 @@ impl App {
         let mut busy = false;
         let mut items: Vec<Item> = vec![];
         let none = |label: &str| Item { icon: None, label: label.into(), detail: String::new(), hits: vec![], act: Do::None };
-        if mode == Mode::Store {
+        if mode == Mode::Ask {
+            for (i, (a, b)) in p.all.iter().enumerate() {
+                if let Some((_, hits)) = fuzzy(&q, a) {
+                    items.push(Item { icon: None, label: a.clone(), detail: b.clone(), hits, act: Do::Reply(i) });
+                }
+            }
+            if items.is_empty() {
+                items.push(none("Ninguna coincide"));
+            }
+        } else if mode == Mode::Store {
             if typed {
                 self.store.0 += 1;
                 self.host.store(&q, self.store.0);
@@ -835,6 +932,11 @@ impl App {
                     v.push((s, Item { icon: None, label: c.title.into(), detail: c.keys.into(), hits, act: Do::Cmd(c.id.into()) }));
                 }
             }
+            for (id, title) in &self.js.commands {
+                if let Some((s, hits)) = fuzzy(q, title) {
+                    v.push((s, Item { icon: Some(icons::file("a.js")), label: title.clone(), detail: "extensión".into(), hits, act: Do::Cmd(id.clone()) }));
+                }
+            }
             for x in &self.exts {
                 for (id, title) in &x.commands {
                     if let Some((s, hits)) = fuzzy(q, title) {
@@ -870,6 +972,11 @@ impl App {
             }
             if items.is_empty() && !busy {
                 items.push(none(if q.chars().count() < 2 { "Escribe al menos dos letras" } else { "Sin resultados" }));
+            }
+        } else if let Some(q) = q.strip_prefix('!') {
+            items = self.diag_items(q.trim());
+            if items.is_empty() {
+                items.push(none(if self.js.on() { "Sin problemas a la vista" } else { "Los problemas los encuentran las extensiones: Alt+X abre la tienda" }));
             }
         } else if let Some(q) = q.strip_prefix(':') {
             let total = self.docs.get(self.tab).map(|d| d.lines.len()).unwrap_or(0);
@@ -980,6 +1087,11 @@ impl App {
                 self.focus = Focus::Editor;
             }
             Do::Cmd(id) => self.run(&id),
+            Do::Reply(i) => {
+                if let Some(rid) = self.js.asking {
+                    self.js_reply(rid, json!(i));
+                }
+            }
             Do::Theme(i) => {
                 if let Some(t) = self.theme_at(i) {
                     self.want_theme = t.name.clone();
@@ -1047,17 +1159,19 @@ impl App {
                         }
                     }
                 }
-                Act::Term(cmd) => {
-                    if self.terms.is_empty() {
-                        self.new_term();
-                    }
-                    self.term_open = true;
-                    self.focus = Focus::Term;
-                    if let Some(t) = self.terms.get_mut(self.term_tab) {
-                        t.send(&format!("{}\r", cmd.replace(['\n', '\r'], " ")));
-                    }
-                }
+                Act::Term(cmd) => self.term_send(&format!("{}\r", cmd.replace(['\n', '\r'], " "))),
             }
+        }
+    }
+    /// Escribe algo en la terminal integrada, abriéndola si hace falta.
+    pub fn term_send(&mut self, s: &str) {
+        if self.terms.is_empty() {
+            self.new_term();
+        }
+        self.term_open = true;
+        self.focus = Focus::Term;
+        if let Some(t) = self.terms.get_mut(self.term_tab) {
+            t.send(s);
         }
     }
     fn load_snips(&mut self, lang: &str) {
@@ -1074,7 +1188,7 @@ impl App {
         }
         self.snips.insert(lang.into(), v);
     }
-    fn insert_snip(&mut self, from: Pos, s: &Snip) {
+    pub fn insert_snip(&mut self, from: Pos, s: &Snip) {
         let Some(d) = self.docs.get_mut(self.tab) else { return };
         let line = &d.lines[from.l];
         let ind: String = line[..line.len() - line.trim_start().len()].into();
@@ -1100,21 +1214,34 @@ impl App {
         let n = s.trim_end_matches(doc::is_word).len();
         (n < s.len()).then(|| (Pos { l: d.cur.l, c: n }, s[n..].to_string()))
     }
-    fn suggest(&mut self) {
+    /// Junta lo que proponen las extensiones con los snippets y las palabras del archivo.
+    pub fn suggest(&mut self) {
         self.comp = None;
-        let Some((from, w)) = self.word_before() else { return };
-        let Some(lang) = self.docs.get(self.tab).map(|d| d.lang.clone()) else { return };
+        let Some(cur) = self.docs.get(self.tab).map(|d| d.cur) else { return };
+        let mut items: Vec<CompItem> = self.js_offers().into_iter().map(|o| CompItem { label: o.label.clone(), kind: o.kind.clone(), put: Put::Ext(o) }).collect();
+        let own = self.suggest_own();
+        // Si una extensión conoce el lenguaje, adivinar palabras solo estorba.
+        let know = !items.is_empty();
+        items.extend(own.into_iter().filter(|x| !know || matches!(x.put, Put::Snip(_))));
+        if !items.is_empty() {
+            let from = self.word_before().map(|w| w.0).unwrap_or(cur);
+            self.comp = Some(Comp { from, items, sel: 0, touched: false });
+        }
+    }
+    fn suggest_own(&mut self) -> Vec<CompItem> {
+        let Some((_, w)) = self.word_before() else { return vec![] };
+        let Some(lang) = self.docs.get(self.tab).map(|d| d.lang.clone()) else { return vec![] };
         use crate::lang::Mode as M;
         if w.chars().count() < 2 || w.starts_with(|c: char| c.is_ascii_digit()) || matches!(lang.mode, M::Plain | M::Markdown | M::Diff | M::Json) {
-            return;
+            return vec![];
         }
         self.load_snips(&lang.id);
         let low = w.to_lowercase();
         let fits = |s: &str| s != w && s.to_lowercase().starts_with(&low);
-        let mut items: Vec<(String, &'static str, Option<Snip>)> = vec![];
+        let mut items: Vec<CompItem> = vec![];
         for s in self.snips.get(&lang.id).into_iter().flatten() {
             if s.prefix.to_lowercase().starts_with(&low) {
-                items.push((s.prefix.clone(), "snippet", Some(s.clone())));
+                items.push(CompItem { label: s.prefix.clone(), kind: "snippet".into(), put: Put::Snip(s.clone()) });
             }
         }
         items.truncate(4);
@@ -1130,21 +1257,20 @@ impl App {
         }
         let mut ws: Vec<(&str, usize)> = count.into_iter().collect();
         ws.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        items.extend(ws.iter().take(8).map(|x| (x.0.to_string(), "en el archivo", None)));
+        items.extend(ws.iter().take(8).map(|x| CompItem { label: x.0.to_string(), kind: "en el archivo".into(), put: Put::Word }));
         let mut kw: Vec<&String> = lang.words().filter(|k| fits(k) && !ws.iter().any(|x| x.0 == k.as_str())).collect();
         kw.sort();
-        items.extend(kw.into_iter().map(|k| (k.clone(), "palabra clave", None)));
+        items.extend(kw.into_iter().map(|k| CompItem { label: k.clone(), kind: "palabra clave".into(), put: Put::Word }));
         items.truncate(8);
-        if !items.is_empty() {
-            self.comp = Some(Comp { from, items, sel: 0, touched: false });
-        }
+        items
     }
     fn take_comp(&mut self) {
         let Some(c) = self.comp.take() else { return };
-        let (w, _, s) = c.items[c.sel].clone();
-        match s {
-            Some(s) => self.insert_snip(c.from, &s),
-            None => {
+        let CompItem { label: w, put, .. } = c.items[c.sel].clone();
+        match put {
+            Put::Snip(s) => self.insert_snip(c.from, &s),
+            Put::Ext(o) => self.js_take(&o),
+            Put::Word => {
                 if let Some(d) = self.doc() {
                     let cur = d.cur;
                     d.replace(c.from, cur, &w);
@@ -1299,11 +1425,29 @@ impl App {
                 self.save_cfg();
                 self.say(if self.nerd { "Iconos de Nerd Font. Si ves cuadritos, F6 vuelve a las insignias" } else { "Iconos en modo insignia" });
             }
+            "fix" | "format" | "autoformat" | "hover" | "def" | "refs" | "impl" | "type" => self.js_do(id),
+            "rename-symbol" => self.js_do("rename"),
+            "ext-reply" | "ext-bar" | "ext-settings" | "ext-trust" | "ext-log" => self.js_do(match id {
+                "ext-reply" => "reply",
+                "ext-bar" => "status",
+                "ext-settings" => "settings",
+                "ext-trust" => "trust",
+                _ => "log",
+            }),
+            "ext-restart" => self.js_start(true),
+            "problems" => self.palette("!", Mode::Any),
+            "next-problem" => self.next_diag(),
+            "follow" => {
+                self.follow_cd = !self.follow_cd;
+                self.save_cfg();
+                self.say(if self.follow_cd { "El explorador sigue la carpeta de la terminal" } else { "El explorador se queda en esta carpeta" });
+                self.follow_term();
+            }
             "exts" => self.palette("", Mode::Exts),
             "store" => self.palette("", Mode::Store),
             "usage" => {
                 self.comp = None;
-                self.overlay = Some(Overlay::Usage { lines: None, connect: false, top: 0 });
+                self.overlay = Some(Overlay::Usage { title: "Uso de IA".into(), lines: None, connect: false, top: 0 });
                 self.host.usage(self.grid.w.saturating_sub(8).min(72));
             }
             "usage-claude" => self.confirm(
@@ -1327,6 +1471,8 @@ impl App {
             _ => {
                 if let Some(x) = self.exts.iter().find(|x| x.commands.iter().any(|c| c.0 == id)).cloned() {
                     self.script(&x, &ext::func_name(id), self.tab);
+                } else if self.js.commands.iter().any(|c| c.0 == id) {
+                    self.js_cmd(id);
                 }
             }
         }
@@ -1387,6 +1533,7 @@ impl App {
             }
             Ev::Mouse(m, x, y) => self.mouse(m, x, y),
         }
+        self.js_tidy();
     }
     fn key(&mut self, k: Key) {
         if self.overlay.is_some() {
@@ -1418,6 +1565,16 @@ impl App {
         let id = match (k.k, ctrl) {
             (K::F(2), _) => "rename",
             (K::F(6), _) => "icons",
+            (K::F(8), _) => "next-problem",
+            (K::F(12), _) if shift => "refs",
+            (K::F(12), _) => "def",
+            (K::Char('f'), _) if k.m & ALT > 0 && shift => "format",
+            (K::Enter, false) if k.m == ALT && !self.find.as_ref().map(|f| f.active).unwrap_or(false) => "fix",
+            (K::Char('.'), true) => "fix",
+            (K::Char('i'), false) if k.m == ALT => "hover",
+            (K::Char('r'), false) if k.m == ALT => "rename-symbol",
+            (K::Char('p'), false) if k.m == ALT => "problems",
+            (K::Char('m'), false) if k.m == ALT => "ext-reply",
             (K::Char('p'), true) => "files",
             (K::Char('f'), true) if shift => "grep",
             (K::Char('f'), false) if k.m == ALT => "grep",
@@ -1509,12 +1666,13 @@ impl App {
         }
         let page = self.layout().editor.h.saturating_sub(2).max(1) as isize;
         let Some(d) = self.docs.get_mut(self.tab) else { return };
-        let mut typed = false;
+        let (mut typed, mut ask) = (false, false);
         match k.k {
+            K::Char(' ') if ctrl => (typed, ask) = (true, true),
             K::Char('h') if ctrl => d.backspace(true),
             K::Char(c) if k.m == 0 => {
                 d.type_char(c);
-                typed = doc::is_word(c);
+                typed = !c.is_whitespace();
             }
             K::Char(_) => return,
             K::Enter => d.newline(),
@@ -1563,6 +1721,7 @@ impl App {
         }
         if typed {
             self.suggest();
+            self.js_complete(ask);
         } else {
             self.comp = None;
         }
@@ -1788,6 +1947,7 @@ impl App {
                     Hit::TermTab(i) => {
                         self.term_tab = i;
                         self.focus = Focus::Term;
+                        self.term_dirty = true;
                     }
                     Hit::Item(i) => {
                         if let Some(Overlay::Pal(p)) = &mut self.overlay {

@@ -7,6 +7,7 @@ pub mod ext;
 pub mod grid;
 pub mod host;
 pub mod icons;
+pub mod js;
 pub mod lang;
 pub mod term;
 pub mod theme;

@@ -71,23 +71,63 @@ fn valid(s: &str) -> bool {
 }
 /// Descarga, comprueba e instala. Devuelve el nombre de la carpeta y un resumen.
 pub fn install(id: &str, dir: &Path) -> Result<(String, String), String> {
+    fetch(id, dir, 0)
+}
+fn fetch(id: &str, dir: &Path, depth: u8) -> Result<(String, String), String> {
     if id.to_lowercase().ends_with(".vsix") {
         let b = std::fs::read(id).map_err(|e| e.to_string())?;
         return unpack(&b, dir);
     }
     let (ns, name) = id.split_once('.').filter(|(a, b)| valid(a) && valid(b)).ok_or("se escribe como autor.nombre")?;
     let v = json(&format!("{}/api/{ns}/{name}", base()))?;
-    let f = &v["files"];
-    let url = f["download"].as_str().ok_or("esa extensión no tiene descarga")?;
-    let b = get(url, 200)?;
-    if let Some(u) = f["sha256"].as_str() {
+    // Las que traen un programa compilado publican una descarga por sistema.
+    let (url, sum) = pick(&v, platform()).ok_or("esa extensión no tiene versión para este sistema")?;
+    let b = get(&url, 200)?;
+    if let Some(u) = &sum {
         let want = String::from_utf8_lossy(&get(u, 1)?).split_whitespace().next().unwrap_or("").to_lowercase();
         let got: String = Sha256::digest(&b).iter().map(|b| format!("{b:02x}")).collect();
         if want != got {
             return Err("la descarga llegó dañada (no coincide su firma SHA-256)".into());
         }
     }
-    unpack(&b, dir)
+    let (id, mut note) = unpack(&b, dir)?;
+    // Algunas no sirven sin otra. Una sola ronda: las dependencias no suelen tener más.
+    let pkg = std::fs::read_to_string(dir.join(&id).join("package.json")).ok().and_then(|s| tx::theme::jsonc(&s)).unwrap_or(Value::Null);
+    for need in pkg["extensionDependencies"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        let low = need.to_lowercase();
+        if depth == 0 && !low.starts_with("vscode.") && !dir.join(&low).exists() {
+            match fetch(need, dir, 1) {
+                Ok(_) => note += &format!(", con {need}"),
+                Err(e) => note += &format!("; falta {need}: {e}"),
+            }
+        }
+    }
+    Ok((id, note))
+}
+/// Nombre de este sistema en la tienda.
+fn platform() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ if Path::new("/etc/alpine-release").exists() => "alpine",
+        o => o,
+    };
+    let cpu = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "arm" => "armhf",
+        a => a,
+    };
+    format!("{os}-{cpu}")
+}
+/// Descarga y firma para este sistema, o las que sirven en cualquiera.
+fn pick(v: &Value, me: String) -> Option<(String, Option<String>)> {
+    let (ds, f) = (&v["downloads"], &v["files"]);
+    let main = f["download"].as_str();
+    let url = ds[&me].as_str().or(ds["universal"].as_str()).or(main.filter(|_| ds.as_object().map(|o| o.is_empty()).unwrap_or(true)))?;
+    // La firma que viene en la ficha es la de su descarga principal; las demás siguen el mismo nombre.
+    let sum = f["sha256"].as_str().and_then(|s| if Some(url) == main { Some(s.to_string()) } else { url.strip_suffix(".vsix").map(|u| format!("{u}.sha256")) });
+    Some((url.into(), sum))
 }
 fn unpack(b: &[u8], dir: &Path) -> Result<(String, String), String> {
     let files = entries(b).ok_or("el archivo .vsix está dañado")?;
@@ -102,10 +142,10 @@ fn unpack(b: &[u8], dir: &Path) -> Result<(String, String), String> {
     let x = Ext::parse(&pkg, Src::Dir(PathBuf::new())).ok_or("su package.json no se entiende")?;
     // Una extensión sin nada aprovechable solo confundiría: mejor decirlo.
     if !x.useful() {
-        return Err(if v["main"].is_string() || v["browser"].is_string() {
-            format!("{} es un programa en JavaScript que solo corre dentro de VS Code; tx usa temas, lenguajes y snippets", x.title)
+        return Err(if v["browser"].is_string() {
+            format!("{} solo funciona en un navegador", x.title)
         } else {
-            format!("{} no trae temas, lenguajes ni snippets", x.title)
+            format!("{} no trae nada que se pueda usar en la terminal", x.title)
         });
     }
     let tmp = dir.join(format!(".{id}.nueva"));
@@ -114,20 +154,30 @@ fn unpack(b: &[u8], dir: &Path) -> Result<(String, String), String> {
         let mut total = 0usize;
         for f in &files {
             let Some(rel) = f.name.strip_prefix("extension/").filter(|r| !r.is_empty() && !r.ends_with('/')) else { continue };
-            // Solo texto de configuración: ni programas ni imágenes.
+            // Sin programa basta con los archivos de configuración; con programa hace falta casi todo.
             let low = rel.to_lowercase();
-            if !(low.ends_with(".json") || low.ends_with(".jsonc") || low.ends_with(".tmlanguage") || low.ends_with(".tmtheme") || low.ends_with(".code-snippets") || low.starts_with("license")) || low.starts_with("node_modules/") {
+            if x.js {
+                if low.ends_with(".map") {
+                    continue;
+                }
+            } else if !(low.ends_with(".json") || low.ends_with(".jsonc") || low.ends_with(".tmlanguage") || low.ends_with(".tmtheme") || low.ends_with(".code-snippets") || low.starts_with("license")) || low.starts_with("node_modules/") {
                 continue;
             }
             if rel.split(['/', '\\']).any(|p| p == ".." || p.contains(':')) || rel.starts_with(['/', '\\']) {
                 return Err("trae rutas peligrosas".into());
             }
             total += f.size;
-            if total > 200 << 20 {
+            if total > 800 << 20 {
                 return Err("es demasiado grande".into());
             }
             let p = tmp.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, inflate(b, f).unwrap_or_default())).map_err(|e| e.to_string())?;
+            let data = inflate(b, f).unwrap_or_default();
+            std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, &data)).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if x.js && (f.run || data.starts_with(b"\x7fELF") || data.starts_with(b"#!")) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
         }
         let to = dir.join(&id);
         if to.exists() {
@@ -139,11 +189,7 @@ fn unpack(b: &[u8], dir: &Path) -> Result<(String, String), String> {
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    let mut note = format!("{}: {}", x.title, x.summary());
-    if v["main"].is_string() || v["browser"].is_string() {
-        note += " (su parte en JavaScript no corre aquí)";
-    }
-    Ok((id, note))
+    Ok((id, format!("{}: {}", x.title, x.summary())))
 }
 
 struct Entry {
@@ -152,6 +198,8 @@ struct Entry {
     packed: usize,
     size: usize,
     at: usize,
+    /// Marcado como ejecutable al empaquetar.
+    run: bool,
 }
 fn u16_at(b: &[u8], i: usize) -> Option<usize> {
     Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize)
@@ -171,7 +219,7 @@ fn entries(b: &[u8]) -> Option<Vec<Entry>> {
         }
         let (nl, xl, cl) = (u16_at(b, i + 28)?, u16_at(b, i + 30)?, u16_at(b, i + 32)?);
         let name = String::from_utf8_lossy(b.get(i + 46..i + 46 + nl)?).to_string();
-        out.push(Entry { name, method: u16_at(b, i + 10)? as u16, packed: u32_at(b, i + 20)?, size: u32_at(b, i + 24)?, at: u32_at(b, i + 42)? });
+        out.push(Entry { name, method: u16_at(b, i + 10)? as u16, packed: u32_at(b, i + 20)?, size: u32_at(b, i + 24)?, at: u32_at(b, i + 42)?, run: u32_at(b, i + 38)? >> 16 & 0o111 != 0 });
         i += 46 + nl + xl + cl;
     }
     Some(out)
@@ -185,7 +233,19 @@ fn inflate(b: &[u8], e: &Entry) -> Result<Vec<u8>, String> {
     .ok_or_else(bad)?;
     match e.method {
         0 => Ok(data.to_vec()),
-        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, e.size.min(64 << 20)).map_err(|_| bad()),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, e.size.min(256 << 20)).map_err(|_| bad()),
         _ => Err(bad()),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn descarga_de_cada_sistema() {
+        let v = serde_json::json!({ "files": { "download": "https://x/r@alpine-arm64.vsix", "sha256": "https://x/r@alpine-arm64.sha256" }, "downloads": { "linux-x64": "https://x/r@linux-x64.vsix", "alpine-arm64": "https://x/r@alpine-arm64.vsix" } });
+        assert_eq!(pick(&v, "linux-x64".into()), Some(("https://x/r@linux-x64.vsix".into(), Some("https://x/r@linux-x64.sha256".into()))));
+        assert_eq!(pick(&v, "win32-x64".into()), None);
+        let v = serde_json::json!({ "files": { "download": "https://x/p.vsix", "sha256": "https://x/p.sha256" }, "downloads": { "universal": "https://x/p.vsix" } });
+        assert_eq!(pick(&v, "darwin-arm64".into()), Some(("https://x/p.vsix".into(), Some("https://x/p.sha256".into()))));
     }
 }

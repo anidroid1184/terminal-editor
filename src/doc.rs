@@ -37,6 +37,8 @@ pub struct Doc {
     pub mtime: Option<u64>,
     /// La próxima vez que se dibuje, mover la vista hasta el cursor.
     pub follow: bool,
+    /// Sube con cada cambio del texto: dice si alguien ya lo vio.
+    pub stamp: u64,
     states: Vec<u32>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -45,6 +47,11 @@ pub struct Doc {
     chain: Option<bool>,
 }
 
+/// Números que nunca se repiten, ni siquiera entre documentos.
+fn stamp() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 pub fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -65,7 +72,7 @@ impl Doc {
         let indent = guess_indent(&lines, &lang);
         Doc {
             path, lines, crlf, bom, lang, indent,
-            cur: Pos::default(), anchor: None, want: None, top: 0, left: 0, mtime: None, follow: true,
+            cur: Pos::default(), anchor: None, want: None, top: 0, left: 0, mtime: None, follow: true, stamp: stamp(),
             states: vec![0], undo: vec![], redo: vec![], next: 1, saved: 0, chain: None,
         }
     }
@@ -125,6 +132,7 @@ impl Doc {
     }
     fn raw(&mut self, a: Pos, b: Pos, text: &str) -> Pos {
         self.states.truncate(a.l + 1);
+        self.stamp = stamp();
         if a.l == b.l && !text.contains('\n') {
             self.lines[a.l].replace_range(a.c..b.c, text);
             return Pos { l: a.l, c: a.c + text.len() };

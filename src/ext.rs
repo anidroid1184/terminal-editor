@@ -27,6 +27,9 @@ pub struct Ext {
     pub themes: Vec<(String, String, bool)>,
     pub snippets: Vec<(String, String)>,
     pub on_save: bool,
+    /// Trae un programa en JavaScript: lo corre el motor de Node.
+    pub js: bool,
+    pub version: String,
     pub langs: Value,
     vs_langs: Value,
     grammars: Value,
@@ -58,6 +61,8 @@ impl Ext {
             keys: if ours { arr("keybindings").iter().filter_map(|x| Some((Key::parse(x["key"].as_str()?)?, s(&x["key"]), s(&x["command"])))).collect() } else { vec![] },
             themes: arr("themes").iter().map(|x| (nls(s(&x["label"]), &name), s(&x["path"]), s(&x["uiTheme"]).starts_with("vs") && !s(&x["uiTheme"]).contains("dark"))).collect(),
             snippets: arr("snippets").iter().map(|x| (s(&x["language"]), s(&x["path"]))).collect(),
+            js: !ours && v["main"].is_string(),
+            version: s(&v["version"]),
             on_save: ours && v["activationEvents"].as_array().map(|a| a.iter().any(|e| e == "onSave")).unwrap_or(false),
             langs: c["txLanguages"].clone(),
             vs_langs: c["languages"].clone(),
@@ -67,7 +72,7 @@ impl Ext {
         })
     }
     pub fn useful(&self) -> bool {
-        self.main.is_some() || !self.themes.is_empty() || !self.snippets.is_empty() || self.langs.is_array() || !self.languages().is_empty()
+        self.main.is_some() || self.js || !self.themes.is_empty() || !self.snippets.is_empty() || self.langs.is_array() || !self.languages().is_empty()
     }
     /// Lenguajes que esta extensión sabe colorear.
     pub fn languages(&self) -> Vec<String> {
@@ -87,6 +92,9 @@ impl Ext {
             if n > 0 {
                 out.push(format!("{n} {}", if n == 1 { one } else { many }));
             }
+        }
+        if self.js {
+            out.push("programa en JavaScript".into());
         }
         out.join(", ")
     }

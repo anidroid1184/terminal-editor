@@ -260,6 +260,8 @@ impl App {
         let q = self.find.as_ref().map(|f| f.q.s.clone()).unwrap_or_default();
         let focused = self.focus == Focus::Editor && self.overlay.is_none();
         let finding = self.find.as_ref().map(|f| f.active).unwrap_or(false);
+        let diags = self.diags_here().to_vec();
+        let tone = [t.del, t.modi, t.accent];
         let d = &mut self.docs[self.tab];
         if d.follow && tr.h > 0 && tr.w > 0 {
             d.follow = false;
@@ -291,13 +293,24 @@ impl App {
             let bg = if here && sel.is_none() { t.line } else { t.bg };
             g.fill(Rect::new(r.x, y, r.w - 1, 1), t.fg, bg);
             let n = format!("{:>w$}", l + 1, w = gw - if gw > 5 { 2 } else { 1 });
-            g.put(r.x, y, tr.x, &n, if here { t.accent } else { t.dim }, bg, 0);
+            let mine: Vec<&crate::js::Diag> = diags.iter().filter(|d| d.a.l <= l && l <= d.b.l).collect();
+            let worst = mine.iter().filter(|d| d.a.l == l).map(|d| d.sev.min(2)).min();
+            g.put(r.x, y, tr.x, &n, worst.map(|s| tone[s as usize]).unwrap_or(if here { t.accent } else { t.dim }), bg, if worst.is_some() { BOLD } else { 0 });
+            if let (Some(s), true) = (worst, gw > 5) {
+                g.put(tr.x - 2, y, tr.x, "●", tone[s as usize], bg, 0);
+            }
             let st = d.state_at(l);
             let s = &d.lines[l];
             let spans = lang::line(&d.lang, s, st).0;
             let found = if s.len() < 100_000 { matches(s, &q) } else { vec![] };
             let lead = s.len() - s.trim_start().len();
             let (mut v, mut k) = (0usize, 0usize);
+            // Tramos con problema en este renglón. Uno vacío se estira para que se vea.
+            let marks: Vec<(usize, usize, usize)> = mine.iter().map(|d| {
+                let a = if d.a.l == l { d.a.c.min(s.len()) } else { lead };
+                let b = if d.b.l == l { d.b.c.min(s.len()) } else { s.len() };
+                (if a == b && a == s.len() { a.saturating_sub(1) } else { a }, b.max(a + 1), d.sev.min(2) as usize)
+            }).collect();
             for (i, c) in s.char_indices() {
                 if v >= d.left + tr.w {
                     break;
@@ -322,6 +335,10 @@ impl App {
                 };
                 if br.map(|(a, e)| a == p || e == p).unwrap_or(false) {
                     at |= UNDER | BOLD;
+                }
+                if let Some(m) = marks.iter().filter(|m| m.0 <= i && i < m.1).min_by_key(|m| m.2) {
+                    at |= UNDER;
+                    b = mix(b, tone[m.2], 0.2);
                 }
                 if w == 0 || (v < d.left && v + w > d.left && c != '\t') {
                     v += w;
@@ -488,6 +505,13 @@ impl App {
         if let (Some(ms), false) = (self.boot, self.narrow()) {
             right.push((format!("listo en {ms:.1} ms"), t.accent, None));
         }
+        let (bad, warn) = (self.js.count(0), self.js.count(1));
+        if bad + warn > 0 {
+            right.insert(0, (if self.narrow() { format!("✕{bad}") } else { format!("✕ {bad}  ▲ {warn}") }, if bad > 0 { t.del } else { t.modi }, Some("problems")));
+        }
+        if !self.js.status.is_empty() && !self.narrow() {
+            right.insert(0, (clip(&self.js.status, (r.w / 4).max(12)), t.dim, Some(if self.js.status.contains("Alt+M") { "ext-reply" } else { "ext-bar" })));
+        }
         let rw: usize = right.iter().map(|x| sw(&x.0) + 2).sum();
         let left_max = max.saturating_sub(rw + 1);
         let x = g.put(r.x, r.y, left_max, " F1 ", t.on_accent, t.accent, BOLD);
@@ -501,6 +525,9 @@ impl App {
             if full {
                 return;
             }
+        } else if let Some((s, c)) = (!self.js.hint.is_empty()).then(|| (self.js.hint.clone(), t.accent)).or_else(|| self.diag_now().map(|d| (d.text.clone(), tone_of(d.sev, t)))) {
+            g.put(x, r.y, left_max, &clip(&s, left_max.saturating_sub(x)), c, bg, 0);
+            self.hits.push((Rect::new(x, r.y, left_max.saturating_sub(x), 1), Hit::Cmd("hover")));
         } else {
             let mut x = x;
             if !self.branch.is_empty() {
@@ -524,17 +551,22 @@ impl App {
     fn draw_comp(&mut self, g: &mut Grid, t: &Theme) {
         let (Some(c), Some((cx, cy))) = (&self.comp, self.cursor) else { return };
         let bg = mix(t.panel, t.fg, 0.1);
-        let lw = c.items.iter().map(|i| sw(&i.0)).max().unwrap_or(0).min(28);
-        let w = (lw + 17).min(g.w);
-        let h = c.items.len();
+        let h = c.items.len().min(9).min(g.h.saturating_sub(4)).max(1);
+        // Con muchas propuestas se ve una ventana que sigue a la elegida.
+        let top = (c.sel + 1).saturating_sub(h);
+        let seen = &c.items[top..(top + h).min(c.items.len())];
+        let lw = seen.iter().map(|i| sw(&i.label)).max().unwrap_or(0).clamp(8, 32);
+        let kw = seen.iter().map(|i| sw(&i.kind)).max().unwrap_or(0).clamp(13, 34);
+        let w = (lw + kw + 4).min(g.w);
         let x = cx.saturating_sub(c.from.c.abs_diff(self.docs[self.tab].cur.c) + 1).min(g.w - w);
         let y = if cy + 1 + h < g.h { cy + 1 } else { cy.saturating_sub(h) };
-        for (i, (s, kind, _)) in c.items.iter().enumerate() {
-            let b = if i == c.sel { t.sel } else { bg };
+        for (i, it) in seen.iter().enumerate() {
+            let on = top + i == c.sel;
+            let b = if on { t.sel } else { bg };
             g.fill(Rect::new(x, y + i, w, 1), t.fg, b);
-            g.put(x + 1, y + i, x + 1 + lw, &clip(s, lw), t.fg, b, if i == c.sel { BOLD } else { 0 });
-            g.put(x + lw + 2, y + i, x + w, kind, t.dim, b, ITALIC);
-            self.hits.push((Rect::new(x, y + i, w, 1), Hit::Comp(i)));
+            g.put(x + 1, y + i, x + 1 + lw, &clip(&it.label, lw), t.fg, b, if on { BOLD } else { 0 });
+            g.put(x + lw + 2, y + i, x + w, &clip(&it.kind, (w - 1).saturating_sub(lw + 2)), t.dim, b, ITALIC);
+            self.hits.push((Rect::new(x, y + i, w, 1), Hit::Comp(top + i)));
         }
     }
 
@@ -554,13 +586,13 @@ impl App {
         let x = (g.w - w) / 2;
         let max = x + w - 2;
         match &o {
-            Overlay::Usage { lines, connect, top } => {
+            Overlay::Usage { title, lines, connect, top } => {
                 let wait = vec![vec![("Leyendo el uso de tus herramientas…".to_string(), crate::uso::Tone::Dim)]];
                 let v = lines.as_ref().unwrap_or(&wait);
                 let rows = v.len().min(g.h.saturating_sub(6)).max(1);
                 let top = (*top).min(v.len().saturating_sub(rows));
                 self.panel(g, Rect::new(x, 1, w, rows + 4), bg, t);
-                g.put(x + 2, 2, max, "Uso de IA", t.accent, bg, BOLD);
+                g.put(x + 2, 2, max, title, t.accent, bg, BOLD);
                 let hint = match (*connect, v.len() > rows) {
                     (true, _) => "Enter conecta Claude Code · Esc cierra",
                     (_, true) => "↑ ↓ mueve · Esc cierra",
@@ -583,7 +615,7 @@ impl App {
                     }
                 }
                 self.overlay = Some(match o {
-                    Overlay::Usage { lines, connect, .. } => Overlay::Usage { lines, connect, top },
+                    Overlay::Usage { title, lines, connect, .. } => Overlay::Usage { title, lines, connect, top },
                     o => o,
                 });
                 return;
@@ -596,11 +628,12 @@ impl App {
                     Mode::Themes => "Escribe para filtrar los temas",
                     Mode::Store => "Buscar en Open VSX: dracula, elixir, snippets…",
                     Mode::Exts => "Enter quita la seleccionada",
+                    Mode::Ask => &p.title,
                     Mode::Any => "Archivo, o > comando, # texto, @ función, : línea",
                 };
                 g.put(x + 2, 2, max, "❯ ", t.accent, bg, BOLD);
                 if p.input.s.is_empty() {
-                    g.put(x + 4, 2, max, ph, t.dim, bg, 0);
+                    g.put(x + 4, 2, max, &clip(ph, max - x - 4), if p.mode == Mode::Ask { t.fg } else { t.dim }, bg, 0);
                 }
                 self.draw_input(g, x + 4, 2, max, &p.input, t, bg, true);
                 let mut p = p.top;
@@ -675,7 +708,7 @@ impl App {
         self.hits.push((r, Hit::Overlay));
     }
 }
-fn wrap(s: &str, w: usize) -> Vec<String> {
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut out = vec![String::new()];
     for p in s.split(' ') {
         let l = out.last_mut().unwrap();
@@ -689,6 +722,9 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
         }
     }
     out
+}
+fn tone_of(sev: u8, t: &Theme) -> u32 {
+    [t.del, t.modi, t.accent][sev.min(2) as usize]
 }
 /// Atajos para la ayuda de la línea de comandos.
 pub fn keys_help() -> String {

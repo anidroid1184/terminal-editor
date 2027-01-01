@@ -35,10 +35,21 @@ pub enum Msg {
     Usage(Vec<crate::uso::Line>, bool),
     Term(usize, Vec<u8>),
     TermExit(usize),
+    /// Un mensaje del motor de extensiones, con el número del motor que lo mandó.
+    Js(u64, serde_json::Value),
+    JsEnd(u64),
+}
+/// Por donde se le habla al motor de extensiones. Al soltarlo, el motor se cierra.
+pub trait Pipe {
+    fn send(&self, line: &str);
 }
 pub trait Shell {
     fn write(&mut self, b: &[u8]);
     fn resize(&mut self, cols: u16, rows: u16);
+    /// Carpeta en la que está el shell, si el sistema deja saberlo.
+    fn cwd(&self) -> Option<PathBuf> {
+        None
+    }
 }
 pub type Res<T> = Result<T, String>;
 
@@ -51,6 +62,10 @@ pub trait Host {
     fn remove(&self, p: &Path) -> Res<()>;
     fn is_dir(&self, p: &Path) -> bool;
     fn exists(&self, p: &Path) -> bool;
+    /// ¿Son la misma carpeta, aunque una pase por un enlace?
+    fn same(&self, a: &Path, b: &Path) -> bool {
+        a == b
+    }
     fn mtime(&self, p: &Path) -> Option<u64>;
     fn index(&self, root: &Path);
     fn search(&self, root: &Path, q: &str, id: u64);
@@ -62,6 +77,10 @@ pub trait Host {
     fn connect_claude(&self) -> Res<()>;
     fn uninstall(&self, dir: &Path) -> Res<()>;
     fn shell(&self, id: usize, cwd: &Path, cols: u16, rows: u16) -> Res<Box<dyn Shell>>;
+    /// Arranca el motor de extensiones de JavaScript.
+    fn js(&self, _root: &Path, _dark: bool, _gen: u64) -> Res<Option<Box<dyn Pipe>>> {
+        Ok(None)
+    }
     fn copy(&self, s: &str);
     fn save_config(&self, s: &str);
 }

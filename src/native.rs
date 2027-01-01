@@ -14,7 +14,7 @@ use tx::app::App;
 use tx::doc::{matches, Pos};
 use tx::ext::{self, Ext, Src};
 use tx::grid::{Cell, Ev, Grid, Key, Mouse, ALT, BOLD, CTRL, ITALIC, K, SHIFT, UNDER};
-use tx::host::{Git, Hit, Host, Msg, Res, Shell};
+use tx::host::{Git, Hit, Host, Msg, Pipe, Res, Shell};
 
 use crate::tienda;
 
@@ -89,6 +89,9 @@ impl Host for Native {
     }
     fn exists(&self, p: &Path) -> bool {
         p.symlink_metadata().is_ok()
+    }
+    fn same(&self, a: &Path, b: &Path) -> bool {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
     }
     fn mtime(&self, p: &Path) -> Option<u64> {
         let m = p.metadata().ok()?.modified().ok()?;
@@ -253,7 +256,7 @@ impl Host for Native {
         drop(p.slave);
         let mut r = p.master.try_clone_reader().map_err(e2s)?;
         let w = p.master.take_writer().map_err(e2s)?;
-        let killer = child.clone_killer();
+        let (killer, pid) = (child.clone_killer(), child.process_id());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let mut b = [0; 16384];
@@ -278,7 +281,43 @@ impl Host for Native {
                 }
             }
         });
-        Ok(Box::new(Pty { m: p.master, w: wt, k: killer }))
+        Ok(Box::new(Pty { m: p.master, w: wt, k: killer, pid }))
+    }
+    fn js(&self, root: &Path, dark: bool, gen: u64) -> Res<Option<Box<dyn Pipe>>> {
+        let conf = conf_dir();
+        // Node lee el motor desde un archivo; se renueva solo si este tx trae otro.
+        let file = conf.join("motor").join("motor.js");
+        if std::fs::read(&file).ok().as_deref() != Some(MOTOR.as_bytes()) {
+            std::fs::create_dir_all(file.parent().unwrap()).and_then(|_| std::fs::write(&file, MOTOR)).map_err(e2s)?;
+        }
+        let node = std::env::var("TX_NODE").unwrap_or_else(|_| "node".into());
+        let mut c = Command::new(node).arg(&file).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { "Las extensiones de JavaScript necesitan Node.js: instálalo con sudo apt install nodejs npm".to_string() } else { format!("No arrancó Node.js: {e}") }
+        })?;
+        let (mut i, o) = (c.stdin.take().unwrap(), c.stdout.take().unwrap());
+        let (wt, wr) = channel::<String>();
+        std::thread::spawn(move || {
+            for l in wr {
+                if i.write_all(l.as_bytes()).and_then(|_| i.write_all(b"\n")).and_then(|_| i.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for l in std::io::BufRead::lines(std::io::BufReader::new(o)).map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str(&l) {
+                    if tx.send(In::Msg(Msg::Js(gen, v))).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = c.wait();
+            let _ = tx.send(In::Msg(Msg::JsEnd(gen)));
+        });
+        let s = |p: &Path| p.to_string_lossy().to_string();
+        let _ = wt.send(serde_json::json!({ "t": "init", "root": s(root), "dir": s(&conf.join("extensiones")), "conf": s(&conf), "dark": dark }).to_string());
+        Ok(Some(Box::new(Motor(wt))))
     }
     fn copy(&self, s: &str) {
         // OSC 52: la propia terminal lo pone en el portapapeles, incluso por SSH.
@@ -291,10 +330,26 @@ impl Host for Native {
         let _ = std::fs::create_dir_all(&d).and_then(|_| std::fs::write(d.join("config.json"), s));
     }
 }
+const MOTOR: &str = include_str!("../js/motor.js");
+struct Motor(Sender<String>);
+impl Pipe for Motor {
+    fn send(&self, line: &str) {
+        let _ = self.0.send(line.into());
+    }
+}
+/// La carpeta donde está parado un proceso.
+fn cwd_of(pid: u32) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        let o = Command::new("lsof").args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        return String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix('n').map(PathBuf::from));
+    }
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
 struct Pty {
     m: Box<dyn MasterPty + Send>,
     w: Sender<Vec<u8>>,
     k: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    pid: Option<u32>,
 }
 impl Shell for Pty {
     fn write(&mut self, b: &[u8]) {
@@ -302,6 +357,9 @@ impl Shell for Pty {
     }
     fn resize(&mut self, cols: u16, rows: u16) {
         let _ = self.m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+    }
+    fn cwd(&self) -> Option<PathBuf> {
+        cwd_of(self.pid?)
     }
 }
 impl Drop for Pty {
@@ -331,7 +389,11 @@ fn all_exts() -> Vec<Ext> {
     let names: Vec<String> = v.iter().map(|x| x.name.clone()).collect();
     v.extend(ext::builtins().into_iter().filter(|x| !names.contains(&x.name)));
     for d in [".vscode/extensions", ".vscode-oss/extensions", ".cursor/extensions", ".vscode-server/extensions"] {
-        v.extend(read_exts(&home().join(d)));
+        // De VS Code se toman temas, lenguajes y snippets; los programas solo los de la tienda propia.
+        v.extend(read_exts(&home().join(d)).into_iter().map(|mut x| {
+            x.js = false;
+            x
+        }).filter(Ext::useful));
     }
     v
 }
@@ -837,14 +899,21 @@ fn run(app: &mut App, scr: &mut Screen, tx: Sender<In>, rx: Receiver<In>, t0: In
     app.after_first_frame();
     app.draw();
     scr.flush(&app.grid, app.cursor)?;
+    let mut followed = false;
     loop {
-        // Tras actividad en la terminal integrada se revisa si cambiaron archivos.
+        // Tras actividad en la terminal integrada se mira si se cambió de carpeta,
+        // que es inmediato, y un momento después si cambiaron archivos.
         let first = if app.term_dirty {
-            match rx.recv_timeout(Duration::from_millis(400)) {
+            match rx.recv_timeout(Duration::from_millis(if followed { 320 } else { 80 })) {
                 Ok(x) => Some(x),
                 Err(RecvTimeoutError::Timeout) => {
-                    app.term_dirty = false;
-                    app.refresh();
+                    if followed {
+                        app.term_dirty = false;
+                        app.refresh();
+                    } else {
+                        app.follow_term();
+                    }
+                    followed = !followed;
                     None
                 }
                 Err(_) => return Ok(()),
@@ -855,6 +924,9 @@ fn run(app: &mut App, scr: &mut Screen, tx: Sender<In>, rx: Receiver<In>, t0: In
                 Err(_) => return Ok(()),
             }
         };
+        if first.is_some() {
+            followed = false;
+        }
         app.now = t0.elapsed().as_millis() as u64;
         let mut next = first;
         // Se atiende todo lo pendiente antes de pintar, sin pasar de unos ms.
@@ -870,6 +942,7 @@ fn run(app: &mut App, scr: &mut Screen, tx: Sender<In>, rx: Receiver<In>, t0: In
             }
             next = if start.elapsed() < Duration::from_millis(8) { rx.try_recv().ok() } else { None };
         }
+        app.js_sync();
         app.draw();
         scr.flush(&app.grid, app.cursor)?;
     }
