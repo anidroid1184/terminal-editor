@@ -10,7 +10,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 unicode-width = "0.2"
-vt100 = "0.16"
+vt100 = "0.18"
 fancy-regex = "0.22"
 rhai = { version = "1", default-features = false, features = ["std", "no_time", "no_module"] }
 
