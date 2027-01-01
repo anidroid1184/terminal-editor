@@ -1,148 +1,150 @@
 # tx
 
-Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto, extensiones de VS Code y el uso semanal de tus herramientas de IA.
+A code editor that lives in the terminal and opens instantly. It comes with a file explorer with icons, syntax colors, an integrated terminal, project-wide search, VS Code extensions and the weekly usage of your AI tools.
 
-![Un archivo de Rust abierto en tx, con el explorador a la izquierda y la terminal abajo](docs/capturas/editor.png)
+![A Rust file open in tx, with the explorer on the left and the terminal below](docs/capturas/editor.png)
 
-Hay dos versiones que hacen lo mismo:
+There are two versions that do the same thing:
 
 | | Rust | Blood |
 | --- | --- | --- |
-| Comando | `tx` | `txb` |
-| Código | [`src/`](src) | [`blood/src/`](blood/src) |
-| Linux y macOS | Sí | Sí, menos Mac con Intel |
-| Android (Termux) y Windows | Sí | No |
-| Extensiones propias en Rhai | Sí | No: trae incluidas las herramientas de texto y ejecutar archivo |
+| Command | `tx` | `txb` |
+| Code | [`src/`](src) | [`blood/src/`](blood/src) |
+| Linux and macOS | Yes | Yes, except Intel Macs |
+| Android (Termux) and Windows | Yes | No |
+| Your own extensions in Rhai | Yes | No: the text tools and the run-file command are built in |
 
-## Por qué existe
+The interface and the command names are in Spanish for now.
 
-VS Code es cómodo pero pesado: tarda en abrir y ocupa mucha memoria. Los editores de terminal son rápidos, pero casi todos piden aprender otra forma de escribir. tx busca lo mejor de los dos: atajos conocidos (Ctrl+S, Ctrl+Z, Ctrl+P), archivos a la vista, temas y lenguajes de la tienda, y nada de espera. Todo lo que no recuerdes se encuentra con **F1**.
+## Why it exists
 
-También es un experimento de terminal para trabajar con IA. Ese trabajo suele repartirse entre el editor, una consola con Claude Code o Codex y la página de cada servicio para saber cuánto uso queda. Aquí todo cabe en una ventana: abres esas herramientas en la terminal integrada y ves el uso de la semana con **Alt+U**.
+VS Code is comfortable but heavy: it takes a while to open and uses a lot of memory. Terminal editors are fast, but almost all of them ask you to learn another way of typing. tx aims for the best of both: familiar shortcuts (Ctrl+S, Ctrl+Z, Ctrl+P), files in view, themes and languages from the store, and no waiting. Anything you do not remember can be found with **F1**.
 
-La segunda versión está hecha en [Blood](https://github.com/anomalyco/blood), un lenguaje nuevo. Escribir el mismo programa en los dos permite comparar los lenguajes con algo real y no con un ejemplo de juguete.
+It is also an experiment in a terminal for working with AI. That work is usually split between the editor, a console with Claude Code or Codex, and each service's page to see how much usage is left. Here everything fits in one window: you open those tools in the integrated terminal and see the week's usage with **Alt+U**.
 
-## Instalar
+The second version is written in [Blood](https://github.com/anomalyco/blood), a new language. Writing the same program in both makes it possible to compare the languages with something real instead of a toy example.
 
-Versión en Rust, para Linux, macOS y Android con [Termux](https://termux.dev):
+## Install
+
+Rust version, for Linux, macOS and Android with [Termux](https://termux.dev):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anidroid1184/terminal-editor/main/instalar.sh | sh
 ```
 
-Versión en Blood, para Linux (Ubuntu 22.04 o más nuevo) y Mac con Apple Silicon:
+Blood version, for Linux (Ubuntu 22.04 or later) and Macs with Apple Silicon:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/anidroid1184/terminal-editor/main/instalar.sh | sh -s -- blood
 ```
 
-Pueden convivir, y el mismo comando sirve para actualizar. Quedan en `~/.local/bin`. Para quitarlas, borra `~/.local/bin/tx` o `~/.local/bin/txb`; la configuración está en `~/.config/tx`.
+They can live side by side, and the same command updates them. They are installed in `~/.local/bin`. To remove them, delete `~/.local/bin/tx` or `~/.local/bin/txb`; the settings are in `~/.config/tx`.
 
-En Windows descarga [tx-x86_64-pc-windows-msvc.exe](https://raw.githubusercontent.com/anidroid1184/terminal-editor/descargas/tx-x86_64-pc-windows-msvc.exe) y ábrelo desde Windows Terminal.
+On Windows, download [tx-x86_64-pc-windows-msvc.exe](https://raw.githubusercontent.com/anidroid1184/terminal-editor/descargas/tx-x86_64-pc-windows-msvc.exe) and open it from Windows Terminal.
 
-## Usar
+## Use
 
 ```sh
-tx                 # abre la carpeta actual
-tx proyecto/       # abre una carpeta
-tx main.py:20      # abre un archivo en la línea 20
+tx                 # opens the current folder
+tx project/        # opens a folder
+tx main.py:20      # opens a file at line 20
 ```
 
-En la versión de Blood el comando es `txb`; lo demás es igual.
+In the Blood version the command is `txb`; everything else is the same.
 
-La pantalla de inicio de la versión en Blood, con los atajos principales:
+The start screen of the Blood version, with the main shortcuts:
 
-![Pantalla de inicio de txb con la lista de atajos](docs/capturas/blood.png)
+![Start screen of txb with the list of shortcuts](docs/capturas/blood.png)
 
-| Atajo | Qué hace |
+| Shortcut | What it does |
 | --- | --- |
-| Ctrl+P | Abrir un archivo por su nombre |
-| F1 | Buscar cualquier comando |
-| Alt+F | Buscar texto en todo el proyecto |
-| Alt+O | Ir a una función o clase |
-| Ctrl+E | Explorador: `n` crea, `r` renombra, `d` borra |
+| Ctrl+P | Open a file by name |
+| F1 | Find any command |
+| Alt+F | Search text in the whole project |
+| Alt+O | Go to a function or class |
+| Ctrl+E | Explorer: `n` creates, `r` renames, `d` deletes |
 | Ctrl+J | Terminal |
-| F8 | Ir al siguiente error |
-| Alt+Enter | Arreglos rápidos para ese error |
-| Alt+Shift+F | Dar formato al archivo |
-| F12 | Ir a la definición; con Shift, dónde se usa |
-| Alt+R | Cambiar un nombre en todo el proyecto |
-| Alt+I | Explicar lo que está bajo el cursor |
-| Alt+X | Buscar e instalar extensiones |
-| Alt+U | Uso semanal de tus herramientas de IA |
-| F5 | Ejecutar el archivo abierto |
-| Ctrl+F / Ctrl+R | Buscar / reemplazar |
-| F6 | Logos de Nerd Font o insignias de dos letras |
+| F8 | Go to the next error |
+| Alt+Enter | Quick fixes for that error |
+| Alt+Shift+F | Format the file |
+| F12 | Go to the definition; with Shift, where it is used |
+| Alt+R | Rename across the whole project |
+| Alt+I | Explain what is under the cursor |
+| Alt+X | Find and install extensions |
+| Alt+U | Weekly usage of your AI tools |
+| F5 | Run the open file |
+| Ctrl+F / Ctrl+R | Find / replace |
+| F6 | Nerd Font logos or two-letter badges |
 
-Los atajos de errores, formato y definiciones funcionan con una [extensión](#extensiones) que sepa de ese lenguaje.
+The shortcuts for errors, formatting and definitions work with an [extension](#extensions) that knows that language.
 
-Los logos necesitan que tu terminal use una [Nerd Font](https://www.nerdfonts.com). Sin ella, tx muestra insignias de color.
+The logos need your terminal to use a [Nerd Font](https://www.nerdfonts.com). Without one, tx shows colored badges.
 
-### El explorador sigue a la terminal
+### The explorer follows the terminal
 
-Si en la terminal integrada cambias de carpeta con `cd`, el explorador muestra esa carpeta, y la búsqueda y Git también se mueven allí. Los archivos abiertos se quedan. Para que no siga a la terminal, pulsa F1 y busca "seguir".
+If you change folders with `cd` in the integrated terminal, the explorer shows that folder, and search and Git move there too. Open files stay open. To stop it from following the terminal, press F1 and search for "seguir" (follow).
 
-![La terminal entró a la carpeta web y el explorador muestra sus archivos](docs/capturas/seguir.png)
+![The terminal entered the web folder and the explorer shows its files](docs/capturas/seguir.png)
 
-### Buscar en el proyecto
+### Search the project
 
-**Alt+F** busca en todos los archivos mientras escribes. Enter abre el resultado en su línea.
+**Alt+F** searches every file as you type. Enter opens the result at its line.
 
-![Resultados de buscar la palabra temperatura en todo el proyecto](docs/capturas/buscar.png)
+![Results of searching for the word temperatura in the whole project](docs/capturas/buscar.png)
 
-### Comandos
+### Commands
 
-**F1** encuentra cualquier acción por su nombre y recuerda su atajo.
+**F1** finds any action by its name and reminds you of its shortcut.
 
-![Lista de comandos filtrada por la palabra term](docs/capturas/comandos.png)
+![List of commands filtered by the word term](docs/capturas/comandos.png)
 
-## Extensiones
+## Extensions
 
-**Alt+X** busca e instala desde [Open VSX](https://open-vsx.org), la tienda abierta con el mismo formato de VS Code. También se puede desde la línea de comandos:
+**Alt+X** searches and installs from [Open VSX](https://open-vsx.org), the open store with the same format as VS Code. You can also do it from the command line, where `buscar` is search, `instalar` is install and `quitar` is remove:
 
 ```sh
 tx ext buscar dracula
 tx ext instalar dracula-theme.theme-dracula
-tx ext instalar archivo.vsix
+tx ext instalar file.vsix
 tx ext quitar dracula-theme.theme-dracula
 ```
 
-![Búsqueda de dracula en la tienda, con autor y descargas](docs/capturas/extensiones.png)
+![Searching for dracula in the store, with author and downloads](docs/capturas/extensiones.png)
 
-Sirven los **temas, lenguajes y snippets**, y también las extensiones que son **programas en JavaScript**: revisan errores, completan código, dan formato y proponen arreglos.
+**Themes, languages and snippets** work, and so do extensions that are **JavaScript programs**: they check for errors, complete code, format and suggest fixes.
 
-### Extensiones en JavaScript
+### JavaScript extensions
 
-tx las corre con [Node.js](https://nodejs.org) en un proceso aparte, así que el editor abre igual de rápido. Ofrece una versión propia de la API de VS Code con lo que tiene sentido en una terminal.
+tx runs them with [Node.js](https://nodejs.org) in a separate process, so the editor opens just as fast. It offers its own version of the VS Code API with what makes sense in a terminal.
 
-Aquí Ruff encontró un nombre que no existe. El mensaje sale abajo, F8 salta al siguiente y Alt+Enter propone arreglos:
+Here Ruff found a name that does not exist. The message appears below, F8 jumps to the next one and Alt+Enter suggests fixes:
 
-![Un archivo de Python con dos problemas marcados y el mensaje del error abajo](docs/capturas/errores.png)
+![A Python file with two problems marked and the error message below](docs/capturas/errores.png)
 
-Y aquí TypeScript completa los campos de un objeto:
+And here TypeScript completes the fields of an object:
 
-![Propuestas de TypeScript para los campos sensor y temperatura](docs/capturas/completar.png)
+![TypeScript suggestions for the fields sensor and temperatura](docs/capturas/completar.png)
 
-**Qué necesitas.** Node.js 18 o más nuevo; algunas piden 20. En Ubuntu 24.04 o más nuevo basta con `sudo apt install nodejs npm`; en versiones anteriores descárgalo de [nodejs.org](https://nodejs.org/en/download). Sin Node, lo demás funciona igual.
+**What you need.** Node.js 18 or later; some ask for 20. On Ubuntu 24.04 or later, `sudo apt install nodejs npm` is enough; on earlier versions, download it from [nodejs.org](https://nodejs.org/en/download). Without Node, everything else works the same.
 
-**Probadas:**
+**Tested:**
 
-| Extensión | Para qué |
+| Extension | What for |
 | --- | --- |
-| `charliermarsh.ruff` | Errores y formato de Python |
-| `dbaeumer.vscode-eslint` | Errores de JavaScript, si tu proyecto usa ESLint |
-| `esbenp.prettier-vscode` | Formato de JavaScript, HTML, CSS, JSON y Markdown |
-| `vscode.typescript-language-features` | Completar, definiciones y renombrar en JavaScript y TypeScript |
-| `rust-lang.rust-analyzer` | Lo mismo para Rust |
-| `redhat.vscode-yaml`, `vscode.css-language-features`, `vscode.json-language-features` | Errores y propuestas en YAML, CSS y JSON |
-| `streetsidesoftware.code-spell-checker` | Ortografía |
-| `editorconfig.editorconfig`, `formulahendry.auto-rename-tag` | Estilo del proyecto y etiquetas de HTML |
+| `charliermarsh.ruff` | Python errors and formatting |
+| `dbaeumer.vscode-eslint` | JavaScript errors, if your project uses ESLint |
+| `esbenp.prettier-vscode` | Formatting for JavaScript, HTML, CSS, JSON and Markdown |
+| `vscode.typescript-language-features` | Completion, definitions and renaming in JavaScript and TypeScript |
+| `rust-lang.rust-analyzer` | The same for Rust |
+| `redhat.vscode-yaml`, `vscode.css-language-features`, `vscode.json-language-features` | Errors and suggestions in YAML, CSS and JSON |
+| `streetsidesoftware.code-spell-checker` | Spelling |
+| `editorconfig.editorconfig`, `formulahendry.auto-rename-tag` | Project style and HTML tags |
 
-**Qué no funciona.** Lo que necesita una ventana gráfica: páginas dentro del editor, paneles laterales, depurador, cuadernos y decoraciones sobre el texto. Una extensión que dependa de eso puede instalarse y servir solo en parte.
+**What does not work.** Anything that needs a graphical window: pages inside the editor, side panels, debugger, notebooks and decorations over the text. An extension that depends on those may install and only partly work.
 
-**Confianza.** Una extensión es un programa con los mismos permisos que tú. Por eso la primera vez que abres una carpeta tx pregunta si pueden correr ahí; respondes con Alt+M. Instala solo las que conozcas.
+**Trust.** An extension is a program with the same permissions as you. That is why, the first time you open a folder, tx asks whether they may run there; you answer with Alt+M. Install only the ones you know.
 
-**Ajustes.** F1 y "configuración" abre `settings.json`, con las mismas opciones de VS Code. Por ejemplo, para dar formato al guardar:
+**Settings.** F1 and "configuración" (settings) opens `settings.json`, with the same options as VS Code. For example, to format on save:
 
 ```json
 {
@@ -151,68 +153,68 @@ Y aquí TypeScript completa los campos de un objeto:
 }
 ```
 
-De lo que ya tengas en `~/.vscode/extensions` se usan solos los temas, lenguajes y snippets. Los programas se instalan desde tx.
+From what you already have in `~/.vscode/extensions`, only themes, languages and snippets are used. Programs are installed from tx.
 
-### Temas
+### Themes
 
-Los temas se prueban al recorrer la lista con las flechas, antes de elegir. Este es Papel, el claro que viene incluido:
+Themes are previewed as you move through the list with the arrow keys, before you choose. This is Papel (Paper), the light one that is included:
 
-![El editor con el tema claro Papel](docs/capturas/temas.png)
+![The editor with the light theme Papel](docs/capturas/temas.png)
 
-No usa la tienda de Microsoft porque sus términos solo la permiten en productos de Microsoft.
+It does not use the Microsoft store because its terms only allow it in Microsoft products.
 
-### Extensiones propias
+### Your own extensions
 
-En la versión de Rust, los comandos nuevos se escriben en [Rhai](https://rhai.rs), un lenguaje parecido a JavaScript:
+In the Rust version, new commands are written in [Rhai](https://rhai.rs), a language similar to JavaScript. `tx ext nueva` creates a new one:
 
 ```sh
-tx ext nueva mi-extension
+tx ext nueva my-extension
 ```
 
 ```js
-fn saludar() {
-    message(`Hola desde la línea ${line()} de ${file()}`);
+fn greet() {
+    message(`Hello from line ${line()} of ${file()}`);
 }
 ```
 
-Funciones disponibles: `text`, `set_text`, `selection`, `replace_selection`, `file`, `language`, `folder`, `line`, `message`, `terminal`, `open`, `command` y `quote`. Una extensión puede ejecutar comandos en tu terminal, así que instala solo las que conozcas.
+Available functions: `text`, `set_text`, `selection`, `replace_selection`, `file`, `language`, `folder`, `line`, `message`, `terminal`, `open`, `command` and `quote`. An extension can run commands in your terminal, so install only the ones you know.
 
-## Uso de IA
+## AI usage
 
-**Alt+U** muestra cuánto has usado cada herramienta en los últimos 7 días: tokens por día, modelos y límites del plan. Lo mismo sale en la línea de comandos con `tx uso`.
+**Alt+U** shows how much you have used each tool in the last 7 days: tokens per day, models and plan limits. The same appears on the command line with `tx uso`.
 
-![Uso semanal de Claude Code, Codex, Gemini CLI y Cursor, con datos de ejemplo](docs/capturas/uso.png)
+![Weekly usage of Claude Code, Codex, Gemini CLI and Cursor, with sample data](docs/capturas/uso.png)
 
-*Datos de ejemplo.*
+*Sample data.*
 
-| Herramienta | Tokens por día | Límites del plan | De dónde sale |
+| Tool | Tokens per day | Plan limits | Where it comes from |
 | --- | --- | --- | --- |
-| Claude Code | Sí | Sí, con `tx uso conectar` | `~/.claude/projects` y su barra de estado |
-| Codex | Sí | Sí | `~/.codex/sessions` |
-| Gemini CLI | Sí | No los guarda | `~/.gemini/tmp` |
-| Cursor | Sí, con un CSV exportado | No | El CSV en `~/Descargas` o `~/Downloads` |
+| Claude Code | Yes | Yes, with `tx uso conectar` | `~/.claude/projects` and its status line |
+| Codex | Yes | Yes | `~/.codex/sessions` |
+| Gemini CLI | Yes | It does not store them | `~/.gemini/tmp` |
+| Cursor | Yes, with an exported CSV | No | The CSV in `~/Descargas` or `~/Downloads` |
 
-- **Claude Code** solo entrega los porcentajes a su [barra de estado](https://code.claude.com/docs/en/statusline), y solo en planes Pro o superiores. `tx uso conectar` agrega esa barra a `~/.claude/settings.json` sin tocar lo demás. Si ya tienes una propia, no la reemplaza.
-- **Cursor** no ofrece una forma oficial de leer el uso de una cuenta personal. En [cursor.com/dashboard](https://cursor.com/dashboard) abre Usage, pulsa Export CSV y deja el archivo en Descargas.
+- **Claude Code** only gives the percentages to its [status line](https://code.claude.com/docs/en/statusline), and only on Pro plans or higher. `tx uso conectar` adds that line to `~/.claude/settings.json` without touching the rest. If you already have your own, it does not replace it.
+- **Cursor** has no official way to read the usage of a personal account. At [cursor.com/dashboard](https://cursor.com/dashboard), open Usage, press Export CSV and leave the file in Downloads.
 
-Todo se lee de tu equipo y nada se envía a internet. Los tokens cuentan solo lo hecho en ese equipo; los porcentajes son de toda la cuenta.
+Everything is read from your computer and nothing is sent to the internet. Tokens count only what was done on that computer; the percentages are for the whole account.
 
-## Clonar y compilar
+## Clone and build
 
 ```sh
 git clone https://github.com/anidroid1184/terminal-editor
 cd terminal-editor
 ```
 
-**Rust.** Necesitas [Rust](https://rustup.rs) y nada más:
+**Rust.** You need [Rust](https://rustup.rs) and nothing else:
 
 ```sh
 cargo run -- .
 cargo test
-cargo build --release      # queda en target/release/tx
+cargo build --release      # output in target/release/tx
 ```
 
-**Blood.** Necesitas Clang 16 o más nuevo y Blood 0.0.28, que se descarga de [sus versiones publicadas](https://github.com/anomalyco/blood/releases/tag/v0.0.28). El lenguaje cambia rápido, así que otra versión puede pedir ajustes:
+**Blood.** You need Clang 16 or later and Blood 0.0.28, which you can download from [its published releases](https://github.com/anomalyco/blood/releases/tag/v0.0.28). The language changes quickly, so another version may need adjustments:
 
 ```sh
 cd blood
@@ -221,14 +223,14 @@ blood build --release -o txb
 ./txb ..
 ```
 
-**Motor de extensiones.** Está en [`js/motor.js`](js/motor.js) y lo usan las dos versiones. Después de cambiarlo, pruébalo y cópialo a la versión de Blood:
+**Extension engine.** It is in [`js/motor.js`](js/motor.js) and both versions use it. After changing it, test it and copy it to the Blood version:
 
 ```sh
 node js/prueba.js
 sh blood/motor.sh
 ```
 
-**Demo web.** `docs/` es la versión de Rust compilada a WebAssembly:
+**Web demo.** `docs/` is the Rust version compiled to WebAssembly:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -237,33 +239,33 @@ cp target/wasm32-unknown-unknown/release/tx.wasm docs/
 python3 -m http.server -d docs
 ```
 
-Cada cambio en `main` se prueba y compila en GitHub Actions. Los binarios quedan en la rama [`descargas`](https://github.com/anidroid1184/terminal-editor/tree/descargas), de donde los baja el instalador, que revisa su firma SHA-256.
+Every change to `main` is tested and built in GitHub Actions. The binaries are left in the [`descargas`](https://github.com/anidroid1184/terminal-editor/tree/descargas) branch, where the installer downloads them from and checks their SHA-256 hash.
 
-## Cómo está hecho
+## How it is made
 
-- **Pinta primero.** La primera pantalla sale antes de recorrer el proyecto, leer Git o cargar extensiones. Eso ocurre en otros hilos.
-- **Escribe solo lo que cambia.** Compara cada pantalla con la anterior y manda a la terminal únicamente las celdas distintas.
-- **Colorea lo visible.** Abrir un archivo de 50 MB no obliga a analizarlo entero.
-- **Las extensiones van aparte.** Corren en Node y hablan con el editor por mensajes. Si una se atasca, el editor sigue respondiendo.
-- **No pierde trabajo.** Si se cierra la ventana, lo que no guardaste queda en `~/.config/tx/recuperado`.
+- **It paints first.** The first screen appears before it walks the project, reads Git or loads extensions. That happens in other threads.
+- **It writes only what changes.** It compares each screen with the previous one and sends the terminal only the cells that differ.
+- **It colors what is visible.** Opening a 50 MB file does not force it to analyze the whole thing.
+- **Extensions run apart.** They run in Node and talk to the editor through messages. If one gets stuck, the editor keeps responding.
+- **It does not lose work.** If the window closes, whatever you had not saved is kept in `~/.config/tx/recuperado`.
 
-Tiempo hasta la primera pantalla, medido con `--medir` en una máquina Linux de prueba:
+Time to the first screen, measured with `--medir` on a Linux test machine:
 
 | | Rust | Blood |
 | --- | --- | --- |
-| Archivo de código normal | 0,3 ms | 0,6 ms |
-| Archivo de 50 MB | 170 ms | 220 ms |
-| Tamaño del programa | 6 MB | 3,6 MB |
+| Normal code file | 0.3 ms | 0.6 ms |
+| 50 MB file | 170 ms | 220 ms |
+| Program size | 6 MB | 3.6 MB |
 
-Mide en tu equipo con `tx --medir archivo` o `txb --medir archivo`.
+Measure it on your computer with `tx --medir file` or `txb --medir file`.
 
-## Planes
+## Roadmap
 
-- **Diseño:** más temas propios, mejores detalles visuales y una pantalla de inicio con proyectos recientes.
-- **Extensiones:** cubrir más partes de la API de VS Code, empezando por los paneles laterales.
-- **Edición:** varios cursores y pantalla dividida.
-- **Después:** depurador y archivos que no estén en UTF-8.
+- **Design:** more built-in themes, better visual details and a start screen with recent projects.
+- **Extensions:** cover more of the VS Code API, starting with the side panels.
+- **Editing:** multiple cursors and split screen.
+- **Later:** a debugger, and files that are not in UTF-8.
 
-Si algo falla o quieres proponer una idea, abre un [issue](https://github.com/anidroid1184/terminal-editor/issues).
+If something fails or you want to suggest an idea, open an [issue](https://github.com/anidroid1184/terminal-editor/issues).
 
-`docs/iconos.woff2` es un recorte de [Symbols Nerd Font](https://github.com/ryanoasis/nerd-fonts).
+`docs/iconos.woff2` is a subset of [Symbols Nerd Font](https://github.com/ryanoasis/nerd-fonts).

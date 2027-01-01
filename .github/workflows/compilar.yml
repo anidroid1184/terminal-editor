@@ -99,7 +99,7 @@ jobs:
       - run: |
           cd listo
           sha256sum tx* > SHA256SUMS
-          echo "Binarios de tx (Rust) y txb (Blood) compilados desde $GITHUB_SHA. Se instalan con instalar.sh." > README.md
+          echo "Binaries of tx (Rust) and txb (Blood) built from $GITHUB_SHA. Install them with instalar.sh." > README.md
           git init -q -b descargas
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
