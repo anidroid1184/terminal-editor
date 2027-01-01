@@ -14,7 +14,6 @@ updates:
     groups:
       github-actions:
         patterns: ['*']
-        update-types: [minor, patch]
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -28,4 +27,7 @@ updates:
     groups:
       cargo:
         patterns: ['*']
-        update-types: [minor, patch]
+    # Big changes are made by hand. Security fixes still arrive.
+    ignore:
+      - dependency-name: '*'
+        update-types: [version-update:semver-major]
