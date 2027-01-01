@@ -100,6 +100,9 @@ pub struct Ext {
     themes: Vec<ThemeRef> = [],
     snippets: Vec<SnipRef> = [],
     contributes: std.json.Value = .Null,
+    /// Trae un programa en JavaScript: lo corre el motor de Node.
+    js: bool = false,
+    version: str = "",
 }
 /// Los textos tipo "%algo%" son traducciones de VS Code que no cargamos.
 priv fn nls(s: str, other: str) -> str { if s.is_empty() || s.starts_with("%") { other.clone() } else { s.clone() } }
@@ -108,7 +111,7 @@ pub fn ext_parse(src: str, dir: str) -> Option<Ext> {
     let v = jsonc(src)?
     let name = js(v, "name")
     if name.is_empty() { return .None }
-    let x = Ext { name: name.clone(), title: nls(js(v, "displayName"), name), desc: nls(js(v, "description"), ""), dir: dir.clone() }
+    let x = Ext { name: name.clone(), title: nls(js(v, "displayName"), name), desc: nls(js(v, "description"), ""), dir: dir.clone(), js: !js(v, "main").is_empty() && !js(v, "main").ends_with(".rhai"), version: js(v, "version") }
     let .Some(c) = v.get_view("contributes") else { return .Some(x) }
     if c.get_view("themes") is .Some(l) {
         for i in 0..l.len() {
@@ -140,7 +143,7 @@ pub fn Ext.languages(x: Ext) -> Vec<str> {
     out
 }
 pub fn Ext.useful(x: Ext) -> bool {
-    !x.commands.is_empty() || !x.themes.is_empty() || !x.snippets.is_empty() || jhas(x.contributes, "txLanguages") || !x.languages().is_empty()
+    x.js || !x.commands.is_empty() || !x.themes.is_empty() || !x.snippets.is_empty() || jhas(x.contributes, "txLanguages") || !x.languages().is_empty()
 }
 priv fn count(mut out: Vec<str>, n: u64, one: str, many: str) {
     if n > 0 { out.push("$n ${if n == 1 { one.clone() } else { many.clone() }}") }
@@ -152,6 +155,7 @@ pub fn Ext.summary(x: Ext) -> str {
     count(mut out, x.themes.len(), "tema", "temas")
     count(mut out, x.languages().len(), "lenguaje", "lenguajes")
     count(mut out, x.snippets.len(), "grupo de snippets", "grupos de snippets")
+    if x.js { out.push("programa en JavaScript") }
     std.text.join(out, ", ")
 }
 pub fn Ext.load(x: Ext, rel: str) -> Option<str> needs { std.sys.Fs } {

@@ -1193,8 +1193,9 @@ const on = {
   theme(m) { S.dark = m.dark; fire('theme', { kind: m.dark ? 2 : 1 }); },
 };
 let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', s => {
+function listen(input) {
+input.setEncoding('utf8');
+input.on('data', s => {
   buf += s; let i;
   while ((i = buf.indexOf('\n')) >= 0) {
     const l = buf.slice(0, i); buf = buf.slice(i + 1); let m; try { m = JSON.parse(l); } catch { continue; }
@@ -1202,4 +1203,20 @@ process.stdin.on('data', s => {
     (async () => on[m.t](m))().catch(e => { note(e); if (m.t === 'cmd' || m.t === 'do') say(one(e && e.message || e).slice(0, 200), true); });
   }
 });
-process.stdin.on('end', async () => { await within(Promise.all(exts.filter(x => x.active).map(x => quiet(async () => { if (x.stop) await x.stop(); for (const s of x.ctx ? x.ctx.subscriptions : []) if (s && s.dispose) s.dispose(); }))), 1500); realExit(0); });
+input.on('end', async () => { await within(Promise.all(exts.filter(x => x.active).map(x => quiet(async () => { if (x.stop) await x.stop(); for (const s of x.ctx ? x.ctx.subscriptions : []) if (s && s.dispose) s.dispose(); }))), 1500); realExit(0); });
+input.on('error', note);
+}
+// Una extensión atascada en un ciclo no deja atender el cierre de arriba. Este vigilante
+// va en otro hilo: si el editor ya no está, termina el proceso.
+new (require('worker_threads').Worker)(`const p = process.ppid; setInterval(() => { if (process.ppid !== p) setTimeout(() => process.kill(process.pid, 'SIGKILL'), 2500); }, 2000);`, { eval: true, execArgv: [] }).unref();
+if (process.argv[2] === '--enchufe') {
+  // txb no puede escribir y leer a la vez en un mismo proceso hijo: escribe por un
+  // enchufe local, en una carpeta que solo puede abrir esta cuenta.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tx-')), at = path.join(dir, 'e');
+  const clean = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { } };
+  process.on('exit', clean);
+  const srv = require('net').createServer({ allowHalfOpen: true }, c => { srv.close(); clean(); listen(c); });
+  srv.listen(at, () => send({ t: 'oye', path: at }));
+  // Si el editor se cerró antes de conectarse, no hay por qué quedarse.
+  setTimeout(() => { if (srv.listening) realExit(0); }, 20000).unref();
+} else listen(process.stdin);

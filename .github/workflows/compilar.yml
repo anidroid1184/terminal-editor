@@ -29,6 +29,8 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }} ${{ matrix.extra }}
       - if: matrix.probar
         run: cargo test
+      - if: matrix.probar && runner.os != 'Windows'
+        run: node js/prueba.js && sh blood/motor.sh --revisar
       - run: cargo build --release --target ${{ matrix.target }}
       - if: matrix.probar
         run: ./target/${{ matrix.target }}/release/tx${{ matrix.ext }} --version

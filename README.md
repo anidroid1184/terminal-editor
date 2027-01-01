@@ -1,6 +1,6 @@
 # tx
 
-Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto, extensiones de la tienda y el uso semanal de tus herramientas de IA.
+Un editor de código que vive en la terminal y abre al instante. Trae explorador de archivos con iconos, colores por lenguaje, terminal integrada, búsqueda en todo el proyecto, extensiones de VS Code y el uso semanal de tus herramientas de IA.
 
 ![Un archivo de Rust abierto en tx, con el explorador a la izquierda y la terminal abajo](docs/capturas/editor.png)
 
@@ -62,13 +62,27 @@ La pantalla de inicio de la versión en Blood, con los atajos principales:
 | Alt+O | Ir a una función o clase |
 | Ctrl+E | Explorador: `n` crea, `r` renombra, `d` borra |
 | Ctrl+J | Terminal |
+| F8 | Ir al siguiente error |
+| Alt+Enter | Arreglos rápidos para ese error |
+| Alt+Shift+F | Dar formato al archivo |
+| F12 | Ir a la definición; con Shift, dónde se usa |
+| Alt+R | Cambiar un nombre en todo el proyecto |
+| Alt+I | Explicar lo que está bajo el cursor |
 | Alt+X | Buscar e instalar extensiones |
 | Alt+U | Uso semanal de tus herramientas de IA |
 | F5 | Ejecutar el archivo abierto |
 | Ctrl+F / Ctrl+R | Buscar / reemplazar |
 | F6 | Logos de Nerd Font o insignias de dos letras |
 
+Los atajos de errores, formato y definiciones funcionan con una [extensión](#extensiones) que sepa de ese lenguaje.
+
 Los logos necesitan que tu terminal use una [Nerd Font](https://www.nerdfonts.com). Sin ella, tx muestra insignias de color.
+
+### El explorador sigue a la terminal
+
+Si en la terminal integrada cambias de carpeta con `cd`, el explorador muestra esa carpeta, y la búsqueda y Git también se mueven allí. Los archivos abiertos se quedan. Para que no siga a la terminal, pulsa F1 y busca "seguir".
+
+![La terminal entró a la carpeta web y el explorador muestra sus archivos](docs/capturas/seguir.png)
 
 ### Buscar en el proyecto
 
@@ -90,17 +104,64 @@ Los logos necesitan que tu terminal use una [Nerd Font](https://www.nerdfonts.co
 tx ext buscar dracula
 tx ext instalar dracula-theme.theme-dracula
 tx ext instalar archivo.vsix
+tx ext quitar dracula-theme.theme-dracula
 ```
 
 ![Búsqueda de dracula en la tienda, con autor y descargas](docs/capturas/extensiones.png)
 
-tx aprovecha los **temas, lenguajes (colores) y snippets**. Los que ya tienes en `~/.vscode/extensions` aparecen solos. Las extensiones que son programas en JavaScript necesitan VS Code; tx avisa y no las instala.
+Sirven los **temas, lenguajes y snippets**, y también las extensiones que son **programas en JavaScript**: revisan errores, completan código, dan formato y proponen arreglos.
+
+### Extensiones en JavaScript
+
+tx las corre con [Node.js](https://nodejs.org) en un proceso aparte, así que el editor abre igual de rápido. Ofrece una versión propia de la API de VS Code con lo que tiene sentido en una terminal.
+
+Aquí Ruff encontró un nombre que no existe. El mensaje sale abajo, F8 salta al siguiente y Alt+Enter propone arreglos:
+
+![Un archivo de Python con dos problemas marcados y el mensaje del error abajo](docs/capturas/errores.png)
+
+Y aquí TypeScript completa los campos de un objeto:
+
+![Propuestas de TypeScript para los campos sensor y temperatura](docs/capturas/completar.png)
+
+**Qué necesitas.** Node.js 18 o más nuevo; algunas piden 20. En Ubuntu 24.04 o más nuevo basta con `sudo apt install nodejs npm`; en versiones anteriores descárgalo de [nodejs.org](https://nodejs.org/en/download). Sin Node, lo demás funciona igual.
+
+**Probadas:**
+
+| Extensión | Para qué |
+| --- | --- |
+| `charliermarsh.ruff` | Errores y formato de Python |
+| `dbaeumer.vscode-eslint` | Errores de JavaScript, si tu proyecto usa ESLint |
+| `esbenp.prettier-vscode` | Formato de JavaScript, HTML, CSS, JSON y Markdown |
+| `vscode.typescript-language-features` | Completar, definiciones y renombrar en JavaScript y TypeScript |
+| `rust-lang.rust-analyzer` | Lo mismo para Rust |
+| `redhat.vscode-yaml`, `vscode.css-language-features`, `vscode.json-language-features` | Errores y propuestas en YAML, CSS y JSON |
+| `streetsidesoftware.code-spell-checker` | Ortografía |
+| `editorconfig.editorconfig`, `formulahendry.auto-rename-tag` | Estilo del proyecto y etiquetas de HTML |
+
+**Qué no funciona.** Lo que necesita una ventana gráfica: páginas dentro del editor, paneles laterales, depurador, cuadernos y decoraciones sobre el texto. Una extensión que dependa de eso puede instalarse y servir solo en parte.
+
+**Confianza.** Una extensión es un programa con los mismos permisos que tú. Por eso la primera vez que abres una carpeta tx pregunta si pueden correr ahí; respondes con Alt+M. Instala solo las que conozcas.
+
+**Ajustes.** F1 y "configuración" abre `settings.json`, con las mismas opciones de VS Code. Por ejemplo, para dar formato al guardar:
+
+```json
+{
+  "editor.formatOnSave": true,
+  "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" }
+}
+```
+
+De lo que ya tengas en `~/.vscode/extensions` se usan solos los temas, lenguajes y snippets. Los programas se instalan desde tx.
+
+### Temas
 
 Los temas se prueban al recorrer la lista con las flechas, antes de elegir. Este es Papel, el claro que viene incluido:
 
 ![El editor con el tema claro Papel](docs/capturas/temas.png)
 
 No usa la tienda de Microsoft porque sus términos solo la permiten en productos de Microsoft.
+
+### Extensiones propias
 
 En la versión de Rust, los comandos nuevos se escriben en [Rhai](https://rhai.rs), un lenguaje parecido a JavaScript:
 
@@ -160,6 +221,13 @@ blood build --release -o txb
 ./txb ..
 ```
 
+**Motor de extensiones.** Está en [`js/motor.js`](js/motor.js) y lo usan las dos versiones. Después de cambiarlo, pruébalo y cópialo a la versión de Blood:
+
+```sh
+node js/prueba.js
+sh blood/motor.sh
+```
+
 **Demo web.** `docs/` es la versión de Rust compilada a WebAssembly:
 
 ```sh
@@ -176,6 +244,7 @@ Cada cambio en `main` se prueba y compila en GitHub Actions. Los binarios quedan
 - **Pinta primero.** La primera pantalla sale antes de recorrer el proyecto, leer Git o cargar extensiones. Eso ocurre en otros hilos.
 - **Escribe solo lo que cambia.** Compara cada pantalla con la anterior y manda a la terminal únicamente las celdas distintas.
 - **Colorea lo visible.** Abrir un archivo de 50 MB no obliga a analizarlo entero.
+- **Las extensiones van aparte.** Corren en Node y hablan con el editor por mensajes. Si una se atasca, el editor sigue respondiendo.
 - **No pierde trabajo.** Si se cierra la ventana, lo que no guardaste queda en `~/.config/tx/recuperado`.
 
 Tiempo hasta la primera pantalla, medido con `--medir` en una máquina Linux de prueba:
@@ -184,14 +253,14 @@ Tiempo hasta la primera pantalla, medido con `--medir` en una máquina Linux de 
 | --- | --- | --- |
 | Archivo de código normal | 0,3 ms | 0,6 ms |
 | Archivo de 50 MB | 170 ms | 220 ms |
-| Tamaño del programa | 6 MB | 3,3 MB |
+| Tamaño del programa | 6 MB | 3,6 MB |
 
 Mide en tu equipo con `tx --medir archivo` o `txb --medir archivo`.
 
 ## Planes
 
 - **Diseño:** más temas propios, mejores detalles visuales y una pantalla de inicio con proyectos recientes.
-- **Servidores de lenguaje (LSP):** errores mientras escribes, ir a la definición y autocompletado inteligente. Hoy solo completa con palabras del archivo.
+- **Extensiones:** cubrir más partes de la API de VS Code, empezando por los paneles laterales.
 - **Edición:** varios cursores y pantalla dividida.
 - **Después:** depurador y archivos que no estén en UTF-8.
 

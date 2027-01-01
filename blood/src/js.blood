@@ -1,0 +1,608 @@
+/// Extensiones en JavaScript. Aquí no se ejecuta nada: un proceso de Node con
+/// `js/motor.js` las corre y los dos se hablan con una línea de JSON por
+/// mensaje. Este archivo mantiene al motor al día con lo que pasa en el editor
+/// y aplica lo que las extensiones piden; `motor_lee` y `motor_escribe` son los
+/// dos hilos que hablan con el proceso.
+namespace txb
+
+/// Lo más grande que se le pasa al motor: más allá, cada tecla costaría.
+const JS_MAX: u64 = 2 << 20
+
+/// Aviso de una extensión. `sev`: 0 error, 1 aviso, 2 información.
+pub struct Diag { a: Pos, b: Pos, sev: u64, text: str, src: str }
+pub struct FileDiags { path: str, items: Vec<Diag> }
+/// Lo que una extensión propone para completar. `filter` es con lo que se compara
+/// lo escrito; `c`, la columna donde empieza lo que se reemplaza.
+pub struct Offer { i: u64, label: str, filter: str, kind: str, insert: str, snippet: bool, c: u64 }
+pub struct Choice { label: str, detail: str }
+priv struct Sent { path: str, v: u64, stamp: u64, dirty: bool, lines: u64 }
+priv struct Spot { path: str = "", a: Pos = Pos {}, c: Pos = Pos {} }
+
+/// Lo que el editor le pide a los hilos del motor.
+pub enum JsOut { Start(u64, str), Stop(u64), Line(u64, str), Plug(u64, str) }
+
+pub struct Js {
+    on: bool = false,
+    /// Distingue los mensajes del motor actual de los de uno que ya se cerró.
+    gen: u64 = 0,
+    key: str = "",
+    root: str = "",
+    commands: Vec<Named> = [],
+    status: str = "",
+    hint: str = "",
+    diags: Vec<FileDiags> = [],
+    sent: Vec<Sent> = [],
+    active: Spot = Spot {},
+    rid: u64 = 0,
+    /// Última respuesta de autocompletado: archivo, renglón y propuestas.
+    offers: Vec<Offer> = [],
+    offers_path: str = "",
+    offers_line: u64 = 0,
+    /// Pregunta que una extensión dejó en pantalla, o 0.
+    asking: u64 = 0,
+    typed: bool = false,
+}
+pub fn Js.count(j: Js, sev: u64) -> u64 {
+    let n: u64 = 0
+    for f in j.diags { for d in f.items { if d.sev == sev { n += 1 } } }
+    n
+}
+/// Un texto como lo escribe JSON, con sus comillas.
+priv fn q(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+priv fn num(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+priv fn yes_in(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+/// A dónde va a parar una posición cuando se cambia `a..b` por algo que termina en `end`.
+priv fn carry(p: Pos, a: Pos, b: Pos, end: Pos) -> Pos {
+    if lt(p, a) { return p }
+    if le(b, p) { return Pos { l: p.l + end.l - b.l, c: if p.l == b.l { end.c + p.c - b.c } else { p.c } } }
+    if lt(end, p) { end } else { p }
+}
+
+// ---- arranque ----
+priv fn App.js_send(mut a: App, line: str) { if a.js.on { a.js_out.push(.Line(a.js.gen, line.clone())) } }
+/// Arranca, reinicia o apaga el motor según las extensiones instaladas.
+pub fn App.js_start(mut a: App, force: bool) {
+    let key = ""
+    for x in a.exts { if x.js { key.push("${x.dir} ${x.version}\n") } }
+    if !force && key == a.js.key && (a.js.on || key.is_empty()) { return }
+    let gen = a.js.gen + 1
+    if a.js.on { a.js_out.push(.Stop(a.js.gen)) }
+    let on = !key.is_empty()
+    a.js = Js { on, gen, key, root: a.root.clone() }
+    if !on { return }
+    a.js_out.push(.Start(gen, a.root.clone()))
+    a.js_send("{\"t\":\"init\",\"root\":${q(a.root)},\"dir\":${q(join(a.conf, "extensiones"))},\"conf\":${q(a.conf)},\"dark\":${!a.theme.light}}")
+    a.js_sync()
+}
+/// La carpeta del editor cambió. Dentro del mismo proyecto el motor sigue igual.
+pub fn App.js_root(mut a: App) { if a.js.on && !inside(a.root, a.js.root) { a.js_start(true) } }
+pub fn App.js_end(mut a: App, gen: u64, why: str) {
+    if gen != a.js.gen || !a.js.on { return }
+    a.js = Js { gen, key: a.js.key.clone() }
+    a.js_out.push(.Stop(gen))
+    a.err(if why.is_empty() { "Las extensiones de JavaScript se cerraron. Necesitan Node.js 18 o más nuevo; F1 y \"reiniciar\" las abre otra vez" } else { why.clone() })
+}
+
+// ---- mantener al día ----
+/// Le cuenta al motor lo que cambió desde la última vez.
+pub fn App.js_sync(mut a: App) {
+    if !a.js.on { return }
+    for i in 0..a.docs.len() {
+        let p = a.docs[i].path.clone()
+        if p.is_empty() { continue }
+        let dirty = a.docs[i].dirty()
+        let stamp = a.docs[i].stamp
+        let n = a.docs[i].lines.len()
+        let k = a.js.sent.find_index { s => s.path == p } ?? a.js.sent.len()
+        let old = k < a.js.sent.len()
+        if old && a.js.sent[k].stamp == stamp && a.js.sent[k].dirty == dirty { continue }
+        let size = n
+        for l in a.docs[i].lines { size += l.len() }
+        if size > JS_MAX { continue }
+        let v = if old { a.js.sent[k].v + 1 } else { 1 }
+        let m = "{\"t\":\"${if old { "change" } else { "open" }}\",\"path\":${q(p)},\"text\":${q(a.docs[i].text())},\"v\":$v,\"dirty\":$dirty"
+        if old {
+            a.shift_diags(i, a.js.sent[k].lines)
+        } else {
+            let tabs = a.docs[i].indent == "\t"
+            m.push(",\"tab\":${if tabs { 4 } else { umax(a.docs[i].indent.len(), 1) }},\"tabs\":$tabs")
+        }
+        m.push("}")
+        a.js_send(m)
+        let s = Sent { path: p, v, stamp, dirty, lines: n }
+        if old { a.js.sent[k] = s } else { a.js.sent.push(s) }
+    }
+    let i: u64 = 0
+    while i < a.js.sent.len() {
+        let p = a.js.sent[i].path.clone()
+        if (a.docs.any { d => d.path == p }) {
+            i += 1
+        } else {
+            a.js_send("{\"t\":\"close\",\"path\":${q(p)}}")
+            let _ = a.js.sent.try_remove(i)
+        }
+    }
+    let now = Spot {}
+    if a.has_doc() {
+        let c = a.docs[a.tab].cur
+        now = Spot { path: a.docs[a.tab].path.clone(), a: c, c }
+        if a.docs[a.tab].sel() is .Some(s) { now.a = if s.0 == c { s.1 } else { s.0 } }
+    }
+    if now.path != a.js.active.path || now.a != a.js.active.a || now.c != a.js.active.c {
+        if !now.path.is_empty() {
+            a.js_send("{\"t\":\"active\",\"path\":${q(now.path)},\"l0\":${now.a.l},\"c0\":${now.a.c},\"l\":${now.c.l},\"c\":${now.c.c},\"typed\":${a.js.typed}}")
+        }
+        a.js.active = now
+    }
+    a.js.typed = false
+}
+/// Mientras llega el análisis nuevo, los avisos bajan o suben con su renglón.
+priv fn App.shift_diags(mut a: App, i: u64, was: u64) {
+    let n = a.docs[i].lines.len()
+    if n == was { return }
+    let p = a.docs[i].path.clone()
+    let .Some(k) = (a.js.diags.find_index { f => f.path == p }) else { return }
+    let from = sub(a.docs[i].cur.l, sub(n, was))
+    for j in 0..a.js.diags[k].items.len() {
+        let x = a.js.diags[k].items[j].a
+        let y = a.js.diags[k].items[j].b
+        if x.l > from {
+            a.js.diags[k].items[j].a = Pos { l: sub(x.l + n, was), c: x.c }
+            a.js.diags[k].items[j].b = Pos { l: sub(y.l + n, was), c: y.c }
+        }
+    }
+}
+pub fn App.js_saved(mut a: App, p: str) {
+    a.js_sync()
+    a.js_send("{\"t\":\"save\",\"path\":${q(p)}}")
+}
+/// Pide algo que resuelve una extensión: formato, ayuda, definición…
+pub fn App.js_do(mut a: App, what: str) {
+    if !a.js.on {
+        a.err("Esto lo ponen las extensiones de JavaScript. Alt+X abre la tienda: prueba con prettier, eslint o ruff")
+        return
+    }
+    a.js_sync()
+    a.js_send("{\"t\":\"do\",\"what\":\"$what\"}")
+}
+pub fn App.js_cmd(mut a: App, id: str) {
+    a.js_sync()
+    a.js_send("{\"t\":\"cmd\",\"id\":${q(id)}}")
+}
+/// `v` ya viene escrito en JSON.
+pub fn App.js_reply(mut a: App, rid: u64, v: str) {
+    if a.js.asking == rid { a.js.asking = 0 }
+    a.js_send("{\"t\":\"reply\",\"rid\":$rid,\"value\":$v}")
+}
+/// Una pregunta nueva reemplaza a la anterior, que queda sin respuesta.
+priv fn App.js_ask(mut a: App, rid: u64) {
+    if a.js.asking != 0 { a.js_reply(a.js.asking, "null") }
+    a.comp.on = false
+    a.js.asking = rid
+}
+/// Si la pregunta ya no está en pantalla, la extensión debe saberlo.
+pub fn App.js_tidy(mut a: App) {
+    let rid = a.js.asking
+    if rid == 0 { return }
+    let here = match a.over.kind {
+        .Pal => a.over.mode == .Ask,
+        .Prompt => match a.over.ask { .Js(r) => r == rid, _ => false },
+        .Confirm => a.over.opts.any { o => match o.y { .Js(r, _) => r == rid, _ => false } },
+        _ => false,
+    }
+    if !here { a.js_reply(rid, "null") }
+}
+
+// ---- autocompletado ----
+pub fn App.js_complete(mut a: App, force: bool) {
+    if !a.js.on || !a.has_doc() || a.docs[a.tab].path.is_empty() { return }
+    a.js.typed = true
+    a.js_sync()
+    a.js.rid += 1
+    let c = a.docs[a.tab].cur
+    a.js_send("{\"t\":\"complete\",\"rid\":${a.js.rid},\"path\":${q(a.docs[a.tab].path)},\"l\":${c.l},\"c\":${c.c},\"force\":$force}")
+}
+/// Propuestas de la última respuesta que todavía encajan con lo escrito.
+pub fn App.js_offers(a: App) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    if a.js.offers.is_empty() || !a.has_doc() { return out }
+    let c = a.docs[a.tab].cur
+    if a.docs[a.tab].path != a.js.offers_path || c.l != a.js.offers_line { return out }
+    let line = a.docs[a.tab].lines[c.l].clone()
+    for o in a.js.offers {
+        if o.c > c.c || line.floor_char_boundary(o.c) != o.c { continue }
+        let w = line[o.c..c.c].clone()
+        let fits = true
+        let i: u64 = 0
+        while i < w.len() {
+            if is_space(ch(w, i)) { fits = false }
+            i += clen(w, i)
+        }
+        if fits && (w.is_empty() || std.text.lower(o.filter).contains(std.text.lower(w))) { out.push(o.clone()) }
+    }
+    out
+}
+pub fn App.js_take(mut a: App, o: Offer) {
+    if !a.has_doc() { return }
+    let cur = a.docs[a.tab].cur
+    let from = a.docs[a.tab].clamp(Pos { l: cur.l, c: umin(o.c, cur.c) })
+    a.js.offers.clear()
+    if o.snippet { a.insert_snip(from, plain_snip(o.insert)) } else { let _ = a.docs[a.tab].replace(from, cur, o.insert) }
+    a.js_sync()
+    a.js_send("{\"t\":\"took\",\"path\":${q(a.docs[a.tab].path)},\"i\":${o.i}}")
+}
+priv fn plain_snip(body: str) -> Snip { Snip { lang: "", prefix: "", body: body.clone(), desc: "" } }
+
+// ---- avisos ----
+pub fn App.diags_here(a: App) -> Vec<Diag> {
+    if !a.has_doc() { return [] }
+    for f in a.js.diags { if f.path == a.docs[a.tab].path { return f.items.clone() } }
+    []
+}
+/// El aviso más grave del renglón del cursor; si está justo encima de uno, ese.
+pub fn App.diag_now(a: App) -> Option<Diag> {
+    if !a.has_doc() { return .None }
+    let c = a.docs[a.tab].cur
+    let best: u64 = 99
+    let out: Option<Diag> = .None
+    for d in a.diags_here() {
+        if d.a.l > c.l || c.l > d.b.l { continue }
+        let n = d.sev + (if le(d.a, c) && le(c, d.b) { 0 } else { 10 })
+        if n < best {
+            best = n
+            out = .Some(d.clone())
+        }
+    }
+    out
+}
+pub fn App.next_diag(mut a: App) {
+    if !a.has_doc() { return }
+    let c = a.docs[a.tab].cur
+    let first: Option<Pos> = .None
+    let after: Option<Pos> = .None
+    for d in a.diags_here() {
+        let p = d.a
+        if first is .Some(f) { if lt(p, f) { first = .Some(p) } } else { first = .Some(p) }
+        if lt(c, p) { if after is .Some(f) { if lt(p, f) { after = .Some(p) } } else { after = .Some(p) } }
+    }
+    let to = if after.is_some() { after } else { first }
+    if to is .Some(p) {
+        a.docs[a.tab].go(a.docs[a.tab].clamp(p), false)
+        a.focus = .Editor
+    } else {
+        a.say("No hay problemas en este archivo")
+    }
+}
+priv struct DiagAt { path: str, d: Diag }
+pub fn App.diag_items(a: App, what: str) -> Vec<Item> {
+    let v: Vec<DiagAt> = []
+    for f in a.js.diags { for d in f.items { v.push(DiagAt { path: f.path.clone(), d: d.clone() }) } }
+    v.sort_by { x, y => if x.d.sev != y.d.sev { x.d.sev.cmp(y.d.sev) } else if x.path != y.path { x.path.cmp(y.path) } else if x.d.a.l != y.d.a.l { x.d.a.l.cmp(y.d.a.l) } else { x.d.a.c.cmp(y.d.a.c) } }
+    let out: Vec<Item> = []
+    for x in v {
+        if fuzzy(what, x.d.text) is .Some(f) {
+            let hits: Vec<u64> = []
+            for h in f.1 { hits.push(h + 2) }
+            let mark = match x.d.sev { 0 => "✕", 1 => "▲", _ => "·" }
+            out.push(Item { label: "$mark ${x.d.text}", detail: "${a.rel(x.path)}:${x.d.a.l + 1}", hits, act: .Open(x.path.clone(), .Some(x.d.a)) })
+        }
+    }
+    out
+}
+
+// ---- mensajes del motor ----
+priv fn rows_of(m: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if m.get_view(key) is .Some(l) { for i in 0..l.len() { if l.at_view(i) is .Some(x) { out.push(x.to_owned()) } } }
+    out
+}
+priv fn start_of(x: std.json.Value) -> Pos { Pos { l: num(x, "l"), c: num(x, "c") } }
+priv fn stop_of(x: std.json.Value) -> Pos { Pos { l: num(x, "l2"), c: num(x, "c2") } }
+pub fn App.js_msg(mut a: App, gen: u64, m: std.json.Value) needs { std.sys.Fs } {
+    if gen != a.js.gen || !a.js.on { return }
+    let rid = num(m, "rid")
+    let path = js(m, "path")
+    let text = js(m, "text")
+    let title = js(m, "title")
+    let doc = a.docs.find_index { d => !path.is_empty() && d.path == path }
+    match js(m, "t") {
+        "ready" => {
+            a.js.commands.clear()
+            for c in rows_of(m, "commands") { a.js.commands.push(Named { id: js(c, "id"), title: js(c, "title") }) }
+        },
+        "msg" => {
+            a.toast = text
+            a.toast_bad = yes_in(m, "err")
+        },
+        "status" => { a.js.status = text },
+        "hint" => { a.js.hint = text },
+        "diag" => {
+            let v: Vec<Diag> = []
+            for x in rows_of(m, "items") { v.push(Diag { a: start_of(x), b: stop_of(x), sev: umin(num(x, "sev"), 2), text: js(x, "text"), src: js(x, "src") }) }
+            if (a.js.diags.find_index { f => f.path == path }) is .Some(i) { let _ = a.js.diags.try_remove(i) }
+            if !v.is_empty() { a.js.diags.push(FileDiags { path, items: v }) }
+        },
+        "indent" => if doc is .Some(i) { a.docs[i].indent = if yes_in(m, "tabs") { "\t" } else { std.text.repeat(" ", clampu(num(m, "size"), 1, 16)) } },
+        "open" => a.js_open(m, rid, path),
+        "edit" => a.js_edit(m, rid, path),
+        "snippet" => {
+            if doc is .Some(i) {
+                a.go_tab(i)
+                let from = a.docs[i].clamp(start_of(m))
+                let to = a.docs[i].clamp(stop_of(m))
+                a.docs[i].go(to, false)
+                a.insert_snip(if lt(to, from) { to } else { from }, plain_snip(text))
+                a.js_sync()
+            }
+            a.js_reply(rid, "${doc.is_some()}")
+        },
+        "save" => {
+            let ok = false
+            if doc is .Some(i) { ok = a.save(i, false) }
+            a.js_reply(rid, "$ok")
+        },
+        "comp" => a.js_comp(m, rid, path),
+        "pick" => {
+            let v: Vec<Choice> = []
+            for x in rows_of(m, "items") { v.push(Choice { label: js(x, "label"), detail: js(x, "detail") }) }
+            a.js_ask(rid)
+            if v.len() <= 4 {
+                let opts: Vec<Opt> = []
+                for i in 0..v.len() { opts.push(Opt { label: if v[i].detail.is_empty() { v[i].label.clone() } else { "${v[i].label}  ·  ${v[i].detail}" }, y: .Js(rid, i) }) }
+                a.over = Overlay { kind: .Confirm, title: "Extensiones", text: title, opts }
+            } else {
+                a.over = Overlay { kind: .Pal, mode: .Ask, title, all: v }
+                a.filter(true)
+            }
+        },
+        "input" => {
+            a.js_ask(rid)
+            let s = js(m, "value")
+            a.over = Overlay { kind: .Prompt, title, text: js(m, "hint"), input: input_of(s), ask: .Js(rid) }
+            a.over.input.fresh = !s.is_empty()
+        },
+        "info" => {
+            let w = umin(sub(a.grid.w, 8), 72)
+            let lines: Vec<UseLine> = []
+            for l in std.text.split(text.trim_end(), "\n") { for s in move wrap(l, w) { lines.push(UseLine { bits: [UseBit { s, tone: .Text }] }) } }
+            a.comp.on = false
+            a.over = Overlay { kind: .Usage, title, lines }
+        },
+        "term" => a.term_send(js(m, "cmd")),
+        "clip" => {
+            a.copied = .Some(text.clone())
+            a.clip = text
+        },
+        "disk" => a.refresh(),
+        "restart" => a.js_start(true),
+        _ => {},
+    }
+}
+priv fn App.js_open(mut a: App, m: std.json.Value, rid: u64, path: str) needs { std.sys.Fs } {
+    let ok = a.open(path, .None)
+    let l: i64 = if m.get_view("l") is .Some(x) { x.as_i64() ?? -1 } else { -1 }
+    if ok && l >= 0 {
+        let t = a.tab
+        let to = a.docs[t].clamp(start_of(m))
+        let l0: i64 = if m.get_view("l0") is .Some(x) { x.as_i64() ?? -1 } else { -1 }
+        let from = if l0 >= 0 { a.docs[t].clamp(Pos { l: l0.to_u64(), c: num(m, "c0") }) } else { to }
+        a.docs[t].go(from, false)
+        if from != to { a.docs[t].go(to, true) }
+    }
+    a.js_sync()
+    if rid > 0 { a.js_reply(rid, "$ok") }
+}
+priv fn App.js_edit(mut a: App, m: std.json.Value, rid: u64, path: str) {
+    // Si el texto cambió mientras la extensión pensaba, sus posiciones ya no sirven.
+    let v = num(m, "v")
+    let at = a.docs.find_index { d => d.path == path }
+    let ok = false
+    if at is .Some(i) {
+        let stamp = a.docs[i].stamp
+        ok = a.js.sent.any { s => s.path == path && s.stamp == stamp && s.v == v }
+        if ok {
+            a.comp.on = false
+            let cur = a.docs[i].cur
+            let anchor = a.docs[i].anchor
+            let top = a.docs[i].top
+            a.docs[i].group()
+            for e in rows_of(m, "edits") {
+                let from = a.docs[i].clamp(start_of(e))
+                let to = a.docs[i].clamp(stop_of(e))
+                if lt(to, from) { continue }
+                let end = a.docs[i].replace(from, to, js(e, "text"))
+                cur = carry(cur, from, to, end)
+                if anchor is .Some(p) { anchor = .Some(carry(p, from, to, end)) }
+            }
+            a.docs[i].ungroup()
+            a.docs[i].cur = a.docs[i].clamp(cur)
+            a.docs[i].anchor = if anchor is .Some(p) { .Some(a.docs[i].clamp(p)) } else { .None }
+            a.docs[i].top = top
+            a.js_sync()
+        }
+    }
+    a.js_reply(rid, "$ok")
+}
+priv fn App.js_comp(mut a: App, m: std.json.Value, rid: u64, path: str) needs { std.sys.Fs } {
+    if rid != a.js.rid || a.over.kind != .Closed || a.focus != .Editor || !a.has_doc() { return }
+    a.js.offers.clear()
+    if a.docs[a.tab].path == path && a.docs[a.tab].cur.l == num(m, "l") {
+        for x in rows_of(m, "items") {
+            let kind = js(x, "kind")
+            let detail = js(x, "detail")
+            if !detail.is_empty() { kind = if kind.is_empty() { detail } else { "$kind  $detail" } }
+            a.js.offers.push(Offer { i: num(x, "i"), label: js(x, "label"), filter: js(x, "filter"), kind, insert: js(x, "insert"), snippet: yes_in(x, "snippet"), c: num(x, "c") })
+        }
+        a.js.offers_path = path.clone()
+        a.js.offers_line = num(m, "l")
+    }
+    // Lo que ya se había elegido con las flechas se conserva.
+    let keep = if a.comp.on && a.comp.touched { a.comp.items[a.comp.sel].word.clone() } else { "" }
+    a.suggest()
+    if !keep.is_empty() && a.comp.on {
+        if (a.comp.items.find_index { i => i.word == keep }) is .Some(i) {
+            a.comp.sel = i
+            a.comp.touched = true
+        }
+    }
+}
+
+// ---- hilos que hablan con Node ----
+/// Abre Node cada vez que se pide y trae lo que dice. Uno a la vez: el siguiente
+/// empieza cuando el anterior se cerró.
+pub fn motor_lee(starts: std.sync.Channel<JsOut>, lines: std.sync.Channel<JsOut>, done: std.sync.Channel<Msg>, waker: terminal.Waker, at: Places)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let next: Option<JsOut> = .None
+    loop {
+        let job = if next is .Some(x) { x.clone() } else { starts.recv() catch { _ => return } }
+        next = .None
+        if job is .Start(gen, root) {
+            let why = ""
+            match motor_abre(at, root) {
+                .Err(e) => { why = e },
+                .Ok(c) => {
+                    next = motor_oye(mut c, gen, starts, lines, done, waker)
+                    c.abort()
+                },
+            }
+            let _ = done.send(.JsEnd(gen, why))
+            let _ = waker.wake()
+        }
+    }
+}
+priv fn motor_abre(at: Places, root: str) -> Result<std.sys.IoChild, str> needs { std.sys.Fs, std.sys.Process } {
+    // Node lee el motor desde un archivo; se renueva solo si este txb trae otro.
+    let dir = join(at.conf, "motor")
+    let file = join(dir, "motor.js")
+    let old = (try std.sys.Fs.read(file)).ok() ?? []
+    if std.text.from_utf8_lossy(old) != MOTOR {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if write_file(file, MOTOR) is .Some(e) { return .Err("No pude escribir $file: $e") }
+    }
+    let c = std.sys.command(at.node)
+    c.args = [file, "--enchufe"]
+    c.cwd = root.clone()
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = .Null
+    o.stderr = .Null
+    match try std.sys.spawn_io(c, o) {
+        .Ok(c) => .Ok(c),
+        .Err(e) => .Err(if e.kind is .NotFound { "Las extensiones de JavaScript necesitan Node.js: instálalo con sudo apt install nodejs npm" } else { "No arrancó Node.js" }),
+    }
+}
+/// Reparte los mensajes hasta que Node se cierra. Devuelve el pedido que llegó mientras tanto.
+priv fn motor_oye(mut c: std.sys.IoChild, gen: u64, starts: std.sync.Channel<JsOut>, lines: std.sync.Channel<JsOut>, done: std.sync.Channel<Msg>, waker: terminal.Waker) -> Option<JsOut>
+    needs { std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let b = std.bytes.Bytes.new()
+    let next: Option<JsOut> = .None
+    let limit: u64 = 0
+    loop {
+        match try c.read_stdout_within(mut b, 1_000_000_000) {
+            .Ok(n) => if n == 0 { return next },
+            .Err(e) => if e.kind != .TimedOut { return next },
+        }
+        // Al pedir otro motor, este tiene unos segundos para cerrarse por las buenas.
+        loop {
+            match starts.try_recv() {
+                .Ok(x) => {
+                    next = .Some(x)
+                    if limit == 0 { limit = std.perf.now_ns() + 3_000_000_000 }
+                },
+                .Err(_) => break,
+            }
+        }
+        if limit != 0 && std.perf.now_ns() > limit { return next }
+        let some = false
+        loop {
+            let e: u64 = b.view_of().find_index { x => x == 10 } ?? { break }
+            let v = (try std.json.Value.parse_bytes(b.view_of()[0..e])).ok()
+            b.consume(e + 1)
+            if v is .Some(m) {
+                if js(m, "t") == "oye" {
+                    let _ = lines.send(.Plug(gen, js(m, "path")))
+                } else {
+                    let _ = done.send(.Js(gen, m))
+                    some = true
+                }
+            }
+        }
+        if some { let _ = waker.wake() }
+    }
+}
+/// Le pasa a Node lo que dice el editor. Lo que llega antes de que Node abra su
+/// enchufe espera aquí.
+pub fn motor_escribe(lines: std.sync.Channel<JsOut>) needs { std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    let wait: Vec<JsOut> = []
+    // Número del último motor que se dio por cerrado.
+    let dead: u64 = 0
+    loop {
+        let x = lines.recv() catch { _ => return }
+        match x {
+            .Line(_, _) => wait.push(x.clone()),
+            .Start(_, _) => {},
+            .Stop(gen) => {
+                dead = gen
+                wait.clear()
+            },
+            .Plug(gen, path) => if gen > dead {
+                match try std.sys.Unix.connect(path) {
+                    .Ok(fd) => {
+                        if motor_dice(fd, gen, wait, lines) { dead = gen }
+                        let _ = try std.sys.Net.close(move fd)
+                    },
+                    .Err(_) => {},
+                }
+                wait.clear()
+            },
+        }
+    }
+}
+/// Devuelve si fue el editor quien terminó la conversación.
+priv fn motor_dice(fd: std.os.Fd, gen: u64, wait: Vec<JsOut>, lines: std.sync.Channel<JsOut>) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    for x in wait { if x is .Line(g, s) { if g == gen && !(try std.sys.Net.send(fd, "$s\n")).is_ok() { return false } } }
+    loop {
+        let x = lines.recv() catch { _ => return true }
+        match x {
+            .Line(g, s) => if g == gen && !(try std.sys.Net.send(fd, "$s\n")).is_ok() { return false },
+            _ => return true,
+        }
+    }
+}
+
+test "motor: el cursor se acomoda a los cambios" {
+    // Cambio antes en el mismo renglón, en renglones de arriba, después y alrededor.
+    assert carry(Pos { l: 1, c: 8 }, Pos { l: 1, c: 0 }, Pos { l: 1, c: 4 }, Pos { l: 1, c: 2 }) == Pos { l: 1, c: 6 }
+    assert carry(Pos { l: 5, c: 3 }, Pos { l: 1, c: 0 }, Pos { l: 3, c: 0 }, Pos { l: 1, c: 0 }) == Pos { l: 3, c: 3 }
+    assert carry(Pos { l: 1, c: 2 }, Pos { l: 1, c: 5 }, Pos { l: 1, c: 9 }, Pos { l: 1, c: 5 }) == Pos { l: 1, c: 2 }
+    assert carry(Pos { l: 2, c: 9 }, Pos { l: 1, c: 0 }, Pos { l: 4, c: 0 }, Pos { l: 2, c: 4 }) == Pos { l: 2, c: 4 }
+}
+test "motor: avisos, arreglos y propuestas" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let a = App.new("/tmp", "/tmp/nada", .Null, 100, 30)
+        let d = Doc.new(a.hl, "/tmp/x.py", "uno\ndos tres\n")
+        a.add_doc(0, move d)
+        a.js.on = true
+        a.js.gen = 1
+        a.js_sync()
+        assert a.js_out.len() == 2
+        a.js_msg(1, jsonc(r#"{"t":"diag","path":"/tmp/x.py","items":[{"l":1,"c":0,"l2":1,"c2":3,"sev":0,"text":"mal","src":"x"}]}"#) ?? .Null)
+        assert a.js.count(0) == 1 && a.diag_now().is_none()
+        a.next_diag()
+        assert a.docs[0].cur == Pos { l: 1, c: 0 } && a.diag_now() is .Some(x) && x.text == "mal"
+        // El cambio solo entra si el texto es el que vio la extensión.
+        a.js_msg(1, jsonc(r#"{"t":"edit","rid":4,"path":"/tmp/x.py","v":9,"edits":[{"l":1,"c":0,"l2":1,"c2":3,"text":"no"}]}"#) ?? .Null)
+        a.docs[0].go(Pos { l: 1, c: 8 }, false)
+        a.js_msg(1, jsonc(r#"{"t":"edit","rid":5,"path":"/tmp/x.py","v":1,"edits":[{"l":1,"c":0,"l2":1,"c2":3,"text":"cuatro"}]}"#) ?? .Null)
+        assert a.docs[0].lines[1] == "cuatro tres" && a.docs[0].cur == Pos { l: 1, c: 11 }
+        // Un mensaje de un motor anterior no cuenta.
+        a.js_msg(0, jsonc(r#"{"t":"status","text":"viejo"}"#) ?? .Null)
+        assert a.js.status == ""
+        a.js_msg(1, jsonc(r#"{"t":"pick","rid":6,"title":"¿Cuál?","items":[{"label":"a","detail":""},{"label":"b","detail":""}]}"#) ?? .Null)
+        assert a.over.kind == .Confirm && a.js.asking == 6
+        a.key(Key { k: K_ESC })
+        a.js_tidy()
+        assert a.js.asking == 0
+    }
+}

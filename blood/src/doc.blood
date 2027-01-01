@@ -21,6 +21,8 @@ pub struct Doc {
     mtime: i64 = 0,
     /// La próxima vez que se dibuje, mover la vista hasta el cursor.
     follow: bool = true,
+    /// Sube con cada cambio del texto: dice si alguien ya lo vio.
+    stamp: u64 = 0,
     states: Vec<u32> = [],
     undos: Vec<Edit> = [],
     redos: Vec<Edit> = [],
@@ -37,7 +39,7 @@ pub fn Doc.new(h: Hl, path: str, src: str) -> Doc {
     let crlf = nl > 0 && std.text.count(src, "\r\n") == nl
     let lines = std.text.split(src, if crlf { "\r\n" } else { "\n" })
     if bom { lines[0] = tail(lines[0], 3) }
-    let d = Doc { path: path.clone(), lines, crlf, bom }
+    let d = Doc { path: path.clone(), lines, crlf, bom, stamp: std.perf.now_ns() }
     d.set_lang(h)
     d.guess_indent()
     d
@@ -107,6 +109,7 @@ pub fn Doc.slice(d: Doc, a: Pos, b: Pos) -> str {
     s
 }
 priv fn Doc.raw(mut d: Doc, a: Pos, b: Pos, text: str) -> Pos {
+    d.stamp += 1
     if d.states.len() > a.l + 1 { d.states.truncate(a.l + 1) }
     if a.l == b.l && !text.contains("\n") {
         let s = std.text.with_capacity(d.lines[a.l].len() + text.len())

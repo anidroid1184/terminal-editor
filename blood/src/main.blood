@@ -1,7 +1,7 @@
 /// Arranque, línea de comandos y bucle principal.
 namespace txb
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 
 priv fn say_out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
 priv fn conf_dir() -> str needs { std.sys.Env } {
@@ -16,6 +16,7 @@ priv fn places() -> Places needs { std.sys.Env } {
         shop: shop_url(),
         claude: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? join(home, ".claude"),
         codex: std.sys.Env.var("CODEX_HOME") ?? join(home, ".codex"),
+        node: std.sys.Env.var("TX_NODE") ?? "node",
         home,
     }
 }
@@ -129,7 +130,7 @@ priv fn usage_cmd(a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
 }
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup } {
-    provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.tasks.PoolTasks, std.sys.FsSys } {
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.tasks.PoolTasks, std.sys.FsSys, std.sys.Net.Live, std.sys.Unix.Live } {
     let t0 = std.perf.now_ns()
     let args: Vec<str> = []
     while std.sys.Env.arg(args.len()) is .Some(x) { args.push(x) }
@@ -226,20 +227,28 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc, std.os.ExitCleanup } {
     let waker = wake.waker()
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     let done: std.sync.Channel<Msg> = std.sync.Channel.unbounded()
+    let starts: std.sync.Channel<JsOut> = std.sync.Channel.unbounded()
+    let lines: std.sync.Channel<JsOut> = std.sync.Channel.unbounded()
     let ok = true
     scope {
         let one = fork { work(jobs, done, waker, at) }
         let two = fork { work(jobs, done, waker, at) }
-        ok = run_ui(mut a, mut h, mut paint, wake, jobs, done, shell, t0)
+        let three = fork { motor_lee(starts, lines, done, waker, at) }
+        let four = fork { motor_escribe(lines) }
+        ok = run_ui(mut a, mut h, mut paint, wake, jobs, done, starts, lines, shell, t0)
         let _ = h.close()
         if !ok { rescue(a) }
         // Si queda una descarga a medias no se espera: se sale de una vez.
         std.sys.Process.exit(if ok { 0 } else { 1 })
         one.join_ok()
         two.join_ok()
+        three.join_ok()
+        four.join_ok()
     }
     jobs.release()
     done.release()
+    starts.release()
+    lines.release()
     wake.close()
     match hup {
         .Some(x) => { let _ = try std.sys.Signals.close(x) },
@@ -273,7 +282,7 @@ priv struct Later { due: u64, j: Job }
 
 /// Atiende teclas, respuestas y terminales hasta salir. Devuelve false si se
 /// perdió la terminal.
-priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: terminal.WakeChannel, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Msg>, shell: str, t0: u64) -> bool
+priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: terminal.WakeChannel, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Msg>, starts: std.sync.Channel<JsOut>, lines: std.sync.Channel<JsOut>, shell: str, t0: u64) -> bool
     needs { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
 {
     let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, 80, 24)
@@ -282,9 +291,22 @@ priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: termina
     // Búsquedas que esperan a que la persona termine de teclear.
     let later: Vec<Later> = []
     let refresh_at: u64 = 0
+    let follow_at: u64 = 0
     let alive = true
     while alive && !a.quit {
+        a.js_tidy()
+        a.js_sync()
         // Pedidos que dejó el editor.
+        for x in move std.mem.take(mut a.js_out) {
+            match x {
+                .Start(_, _) => { let _ = starts.send(x) },
+                .Stop(_) => {
+                    let _ = starts.send(x.clone())
+                    let _ = lines.send(x)
+                },
+                _ => { let _ = lines.send(x) },
+            }
+        }
         for j in move std.mem.take(mut a.jobs) {
             let wait: u64 = match j { .Grep(_, _, _) => 60, .Store(_, _) => 300, _ => 0 }
             if wait == 0 {
@@ -316,8 +338,11 @@ priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: termina
         if pending { due = now + 5_000_000 } else if slots.len() > 1 { due = now + 60_000_000 }
         if !later.is_empty() { due = sooner(due, later[0].due) }
         if a.term_dirty {
-            if refresh_at == 0 { refresh_at = now + 400_000_000 }
-            due = sooner(due, refresh_at)
+            if refresh_at == 0 {
+                refresh_at = now + 400_000_000
+                follow_at = now + 80_000_000
+            }
+            due = sooner(due, if follow_at != 0 { follow_at } else { refresh_at })
         }
         due = u.wait_deadline(due)
         let extra: i32 = if a.term_tab < a.terms.len() { fd_of(slots, a.terms[a.term_tab].id) } else { -1 }
@@ -353,7 +378,15 @@ priv fn run_ui(mut a: App, mut h: terminal.Host, mut paint: Paint, wake: termina
         read_terms(mut a, mut slots)
         let now = std.perf.now_ns()
         if !later.is_empty() && later[0].due <= now { if later.try_pop() is .Some(l) { let _ = jobs.send(l.j) } }
-        // Tras actividad en la terminal integrada se revisa si cambiaron archivos.
+        // Tras actividad en la terminal integrada se mira si se cambió de carpeta,
+        // que es inmediato, y un momento después si cambiaron archivos.
+        if follow_at != 0 && follow_at <= now {
+            follow_at = 0
+            if a.follow_cd && a.term_tab < a.terms.len() {
+                let id = a.terms[a.term_tab].id
+                for i in 0..slots.len() { if slots[i].id == id { let _ = jobs.send(.Cwd(id, slots[i].p.process_id().raw())) } }
+            }
+        }
         if a.term_dirty && refresh_at != 0 && refresh_at <= now {
             a.term_dirty = false
             refresh_at = 0

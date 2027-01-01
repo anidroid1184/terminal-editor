@@ -20,7 +20,7 @@ pub enum Tone { Text, Dim, Accent, Warn, Bad, Title }
 pub struct UseBit { s: str, tone: Tone }
 pub struct UseLine { bits: Vec<UseBit> = [] }
 /// Dónde busca cada cosa; se arma al arrancar porque los otros hilos no leen el entorno.
-pub struct Places { conf: str, home: str, shop: str, claude: str, codex: str }
+pub struct Places { conf: str, home: str, shop: str, claude: str, codex: str, node: str = "node" }
 
 priv fn jv(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
 priv fn jn(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }

@@ -222,6 +222,7 @@ priv fn App.draw_editor(mut a: App, mut g: Grid, r: Rect, t: Theme) {
     let br = a.docs[k].bracket()
     let unit = if a.docs[k].indent == "\t" { TAB } else { umax(a.docs[k].indent.len(), 1) }
     let paint = Paper { t: t.clone(), tr, left: a.docs[k].left, unit, guide: mix(t.bg, t.dim, 0.35) }
+    let diags = a.diags_here()
     let spans: Vec<Span> = []
     for row in 0..tr.h {
         let l = top + row
@@ -232,11 +233,23 @@ priv fn App.draw_editor(mut a: App, mut g: Grid, r: Rect, t: Theme) {
         g.fill(rc(r.x, y, r.w - 1, 1), t.fg, bg)
         let num = "${l + 1}"
         let w = gw - (if gw > 5 { 2 } else { 1 })
-        let _ = g.put(r.x + sub(w, num.len()), y, tr.x, num, if here { t.accent } else { t.dim }, bg, 0)
+        // Tramos con problema en este renglón. Uno vacío se estira para que se vea.
+        let worst: u64 = 9
+        let marks: Vec<Mark> = []
+        for d in diags {
+            if d.a.l > l || l > d.b.l { continue }
+            if d.a.l == l { worst = umin(worst, d.sev) }
+            let n = a.docs[k].lines[l].len()
+            let from = if d.a.l == l { umin(d.a.c, n) } else { lead(a.docs[k].lines[l]) }
+            let to = if d.b.l == l { umin(d.b.c, n) } else { n }
+            marks.push(Mark { a: if from == to && from == n { sub(from, 1) } else { from }, b: umax(to, from + 1), sev: d.sev })
+        }
+        let _ = g.put(r.x + sub(w, num.len()), y, tr.x, num, if worst < 9 { tone_of(worst, t) } else if here { t.accent } else { t.dim }, bg, if worst < 9 { BOLD } else { 0 })
+        if worst < 9 && gw > 5 { let _ = g.put(tr.x - 2, y, tr.x, "●", tone_of(worst, t), bg, 0) }
         let st = a.docs[k].state_at(mut a.hl, l)
         spans.clear()
         let _ = a.hl.line(a.docs[k].lang, a.docs[k].lines[l], st, mut spans)
-        paint.row(mut g, a.docs[k].lines[l], l, y, bg, spans, q, sel, br)
+        paint.row(mut g, a.docs[k].lines[l], l, y, bg, spans, q, sel, br, marks)
     }
     // Barra de desplazamiento.
     let x = r.x + r.w - 1
@@ -252,9 +265,11 @@ priv fn App.draw_editor(mut a: App, mut g: Grid, r: Rect, t: Theme) {
         if cur.l >= top && cur.l < top + tr.h && v >= left && v <= left + tr.w { a.cursor = .Some((tr.x + v - left, tr.y + cur.l - top)) }
     }
 }
+priv struct Mark { a: u64, b: u64, sev: u64 }
+priv fn tone_of(sev: u64, t: Theme) -> u32 { match sev { 0 => t.del, 1 => t.modi, _ => t.accent } }
 /// Lo que no cambia de una línea a otra al pintar el texto.
 priv struct Paper { t: Theme, tr: Rect, left: u64, unit: u64, guide: u32 }
-priv fn Paper.row(p: Paper, mut g: Grid, s: str, l: u64, y: u64, bg: u32, spans: Vec<Span>, q: str, sel: Option<(Pos, Pos)>, br: Option<(Pos, Pos)>) {
+priv fn Paper.row(p: Paper, mut g: Grid, s: str, l: u64, y: u64, bg: u32, spans: Vec<Span>, q: str, sel: Option<(Pos, Pos)>, br: Option<(Pos, Pos)>, marks: Vec<Mark>) {
     let found = if q.is_empty() || s.len() >= 100_000 { [] } else { matches(s, q) }
     let ind = lead(s)
     let end = p.left + p.tr.w
@@ -272,6 +287,12 @@ priv fn Paper.row(p: Paper, mut g: Grid, s: str, l: u64, y: u64, bg: u32, spans:
         if sel is .Some(r) { if le(r.0, at) && lt(at, r.1) { b = p.t.sel } }
         let st: u8 = if tok == T_COM { ITALIC } else if tok == T_KW || tok == T_HEAD { BOLD } else { 0 }
         if br is .Some(r) { if r.0 == at || r.1 == at { st = st | UNDER | BOLD } }
+        let bad: u64 = 9
+        for m in marks { if m.a <= i && i < m.b { bad = umin(bad, m.sev) } }
+        if bad < 9 {
+            st = st | UNDER
+            b = mix(b, tone_of(bad, p.t), 0.2)
+        }
         // Un carácter ancho partido por el borde izquierdo no se dibuja.
         if !(v < p.left && v + w > p.left && c != 9) {
             for j in 0..w {
@@ -383,6 +404,10 @@ priv fn App.draw_status(mut a: App, mut g: Grid, r: Rect, t: Theme) {
     g.fill(r, t.fg, bg)
     let max = r.x + r.w
     let right: Vec<Bit> = []
+    if !a.js.status.is_empty() && !a.narrow() { right.push(Bit { s: clip(a.js.status, umax(r.w / 4, 12)), c: t.dim, cmd: if a.js.status.contains("Alt+M") { "ext-reply" } else { "ext-bar" } }) }
+    let bad = a.js.count(0)
+    let warn = a.js.count(1)
+    if bad + warn > 0 { right.push(Bit { s: if a.narrow() { "✕$bad" } else { "✕ $bad  ▲ $warn" }, c: if bad > 0 { t.del } else { t.modi }, cmd: "problems" }) }
     let path = ""
     if a.has_doc() {
         let k = a.tab
@@ -408,6 +433,17 @@ priv fn App.draw_status(mut a: App, mut g: Grid, r: Rect, t: Theme) {
         let m = if full { max } else { lm }
         let _ = g.put(x, r.y, m, clip(a.toast, sub(m, x)), if a.toast_bad { t.del } else { t.add }, bg, BOLD)
         if full { return }
+    } else if !a.js.hint.is_empty() || a.diag_now().is_some() {
+        let s = a.js.hint.clone()
+        let c = t.accent
+        if s.is_empty() {
+            if a.diag_now() is .Some(d) {
+                s = d.text.clone()
+                c = tone_of(d.sev, t)
+            }
+        }
+        let _ = g.put(x, r.y, lm, clip(s, sub(lm, x)), c, bg, 0)
+        a.hot(rc(x, r.y, sub(lm, x), 1), .Cmd("hover"))
     } else {
         if !a.branch.is_empty() { x = g.put(x, r.y, lm, clip("${if a.nerd { "\u{f126}" } else { "⎇" }} ${a.branch}", 24), t.modi, bg, 0) + 2 }
         if !path.is_empty() { let _ = g.put(x, r.y, lm, clip(a.rel(path), sub(lm, x)), t.dim, bg, 0) }
@@ -423,20 +459,28 @@ priv fn App.draw_comp(mut a: App, mut g: Grid, t: Theme) {
     if !a.comp.on || !a.has_doc() { return }
     let .Some(c) = a.cursor else { return }
     let bg = mix(t.panel, t.fg, 0.1)
-    let lw: u64 = 0
-    for i in a.comp.items { lw = umax(lw, sw(i.word)) }
-    lw = umin(lw, 28)
-    let w = umin(lw + 17, g.w)
-    let h = a.comp.items.len()
+    let n = a.comp.items.len()
+    let h = umax(umin(umin(n, 9), sub(g.h, 4)), 1)
+    // Con muchas propuestas se ve una ventana que sigue a la elegida.
+    let top = sub(a.comp.sel + 1, h)
+    let lw: u64 = 8
+    let kw: u64 = 13
+    for i in top..top + h {
+        lw = umax(lw, sw(a.comp.items[i].word))
+        kw = umax(kw, sw(a.comp.items[i].kind))
+    }
+    lw = umin(lw, 32)
+    kw = umin(kw, 34)
+    let w = umin(lw + kw + 4, g.w)
     let x = umin(sub(c.0, sub(a.docs[a.tab].cur.c, a.comp.from.c) + 1), g.w - w)
     let y = if c.1 + 1 + h < g.h { c.1 + 1 } else { sub(c.1, h) }
     for i in 0..h {
-        let on = i == a.comp.sel
+        let on = top + i == a.comp.sel
         let b = if on { t.sel } else { bg }
         g.fill(rc(x, y + i, w, 1), t.fg, b)
-        let _ = g.put(x + 1, y + i, x + 1 + lw, clip(a.comp.items[i].word, lw), t.fg, b, if on { BOLD } else { 0 })
-        let _ = g.put(x + lw + 2, y + i, x + w, a.comp.items[i].kind, t.dim, b, ITALIC)
-        a.hot(rc(x, y + i, w, 1), .Comp(i))
+        let _ = g.put(x + 1, y + i, x + 1 + lw, clip(a.comp.items[top + i].word, lw), t.fg, b, if on { BOLD } else { 0 })
+        let _ = g.put(x + lw + 2, y + i, x + w, clip(a.comp.items[top + i].kind, sub(w, lw + 3)), t.dim, b, ITALIC)
+        a.hot(rc(x, y + i, w, 1), .Comp(top + i))
     }
 }
 priv fn App.panel(mut a: App, mut g: Grid, r: Rect, bg: u32, t: Theme) {
@@ -469,9 +513,9 @@ priv fn App.draw_overlay(mut a: App, mut g: Grid, t: Theme) {
         let rows = umax(umin(n, sub(g.h, 6)), 1)
         a.over.top = umin(a.over.top, sub(n, rows))
         a.panel(mut g, rc(x, 1, w, rows + 4), bg, t)
-        let _ = g.put(x + 2, 2, max, "Uso de IA", t.accent, bg, BOLD)
+        let _ = g.put(x + 2, 2, max, a.over.title, t.accent, bg, BOLD)
         let hint = if a.over.connect { "Enter conecta Claude Code · Esc cierra" } else if n > rows { "↑ ↓ mueve · Esc cierra" } else { "Esc cierra" }
-        let _ = g.put(umax(sub(max, sw(hint)), x + 13), 2, max, hint, t.dim, bg, 0)
+        let _ = g.put(umax(sub(max, sw(hint)), x + 4 + sw(a.over.title)), 2, max, hint, t.dim, bg, 0)
         for i in 0..rows {
             let c = x + 2
             for b in a.over.lines[a.over.top + i].bits {
@@ -513,9 +557,10 @@ priv fn App.draw_palette(mut a: App, mut g: Grid, x: u64, w: u64, bg: u32, t: Th
             .Themes => "Escribe para filtrar los temas",
             .Store => "Buscar en Open VSX: dracula, elixir, snippets…",
             .Exts => "Enter quita la seleccionada",
+            .Ask => a.over.title.clone(),
             .Any => "Archivo, o > comando, # texto, @ función, : línea",
         }
-        let _ = g.put(x + 4, 2, max, hint, t.dim, bg, 0)
+        let _ = g.put(x + 4, 2, max, clip(hint, max - x - 4), if a.over.mode == .Ask { t.fg } else { t.dim }, bg, 0)
     }
     a.cursor = .Some(draw_input(mut g, x + 4, 2, max, a.over.input, t, bg, true))
     let sel = a.over.sel
@@ -550,7 +595,7 @@ priv fn App.draw_palette(mut a: App, mut g: Grid, x: u64, w: u64, bg: u32, t: Th
     }
     if a.over.busy { let _ = g.put(max - 9, 2, max, "buscando…", t.dim, bg, ITALIC) }
 }
-priv fn wrap(s: str, w: u64) -> Vec<str> {
+pub fn wrap(s: str, w: u64) -> Vec<str> {
     let out: Vec<str> = []
     let l = ""
     for p in std.text.split(s, " ") {

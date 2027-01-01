@@ -96,12 +96,12 @@ pub fn Input.paste(mut i: Input, s: str) {
     i.cut(i.c, i.c, out)
 }
 
-pub enum Do { Open(str, Option<Pos>), Goto(Pos), Cmd(str), Theme(u64), Install(str), Remove(str, str), Nothing }
+pub enum Do { Open(str, Option<Pos>), Goto(Pos), Cmd(str), Theme(u64), Install(str), Remove(str, str), Reply(u64), Nothing }
 pub struct Item { icon: Option<Icon> = .None, label: str, detail: str = "", hits: Vec<u64> = [], act: Do = .Nothing }
 @derive(Copy, Eq)
-pub enum PalMode { Any, Themes, Store, Exts }
-pub enum Ask { Nothing, SaveAs(u64), NewFile(str), Rename(str) }
-pub enum Yes { SaveClose(u64), DropClose(u64), SaveQuit, Quit, Delete(str), Uninstall(str), Overwrite(u64), Reload(u64), Connect, No }
+pub enum PalMode { Any, Themes, Store, Exts, Ask }
+pub enum Ask { Nothing, SaveAs(u64), NewFile(str), Rename(str), Js(u64) }
+pub enum Yes { SaveClose(u64), DropClose(u64), SaveQuit, Quit, Delete(str), Uninstall(str), Overwrite(u64), Reload(u64), Connect, Js(u64, u64), No }
 pub struct Opt { label: str, y: Yes }
 
 @derive(Copy, Eq)
@@ -119,12 +119,14 @@ pub struct Overlay {
     text: str = "",
     ask: Ask = .Nothing,
     opts: Vec<Opt> = [],
-    /// Uso de IA: las líneas y si falta conectar Claude Code.
+    /// Solo en `Ask`: todas las opciones que puso una extensión.
+    all: Vec<Choice> = [],
+    /// Panel para leer: las líneas y si falta conectar Claude Code.
     lines: Vec<UseLine> = [],
     connect: bool = false,
 }
 pub struct Find { on: bool = false, q: Input = Input {}, to: Input = Input {}, replacing: bool = false, in_to: bool = false, active: bool = false }
-pub struct CompItem { word: str, kind: str, snip: Option<Snip> = .None }
+pub struct CompItem { word: str, kind: str, snip: Option<Snip> = .None, offer: Option<Offer> = .None }
 pub struct Comp { on: bool = false, from: Pos = Pos {}, items: Vec<CompItem> = [], sel: u64 = 0, touched: bool = false }
 
 pub const G_NONE: u8 = 0
@@ -135,7 +137,7 @@ pub struct GitFile { path: str, k: u8 }
 pub struct Found { path: str, line: u64, text: str }
 
 /// Trabajo que se hace por fuera del hilo que dibuja.
-pub enum Job { Index(str), Grep(str, str, u64), Git(str), Exts, Store(str, u64), Install(str), Usage(u64), Connect }
+pub enum Job { Index(str), Grep(str, str, u64), Git(str), Exts, Store(str, u64), Install(str), Usage(u64), Connect, Cwd(u64, u32) }
 pub enum Msg {
     Index(Vec<str>),
     Found(u64, Vec<Found>),
@@ -145,6 +147,11 @@ pub enum Msg {
     Installed(Result<Installed, str>),
     Usage(Vec<UseLine>, bool),
     Connected(Option<str>),
+    /// Carpeta en la que está parada una terminal.
+    Cwd(u64, str),
+    /// Mensajes del motor de extensiones, con el número del motor que los mandó.
+    Js(u64, std.json.Value),
+    JsEnd(u64, str),
 }
 pub struct NewTerm { id: u64, cols: u64, rows: u64 }
 
@@ -210,6 +217,10 @@ pub struct App {
     copied: Option<str> = .None,
     open_terms: Vec<NewTerm> = [],
     shut_terms: Vec<u64> = [],
+    js_out: Vec<JsOut> = [],
+    js: Js = Js {},
+    /// El explorador sigue a la terminal cuando allí se cambia de carpeta.
+    follow_cd: bool = true,
 }
 
 pub fn file_icon(name: str) -> Icon {
@@ -262,7 +273,8 @@ pub fn App.new(root: str, conf: str, cfg: std.json.Value, w: u64, h: u64) -> App
     if !found { if cfg.get_view("themeColors") is .Some(v) { theme = theme_from_list(v, want) ?? theme } }
     let side = if cfg.get_view("sidebar") is .Some(v) { v.as_bool() ?? true } else { true }
     let nerd = if cfg.get_view("nerdFont") is .Some(v) { v.as_bool() ?? false } else { false }
-    let a = App { root: root.clone(), conf: conf.clone(), hl: Hl.new(), theme, want_theme: want, side: side && w >= 72, nerd }
+    let follow_cd = if cfg.get_view("followTerminal") is .Some(v) { v.as_bool() ?? true } else { true }
+    let a = App { follow_cd, root: root.clone(), conf: conf.clone(), hl: Hl.new(), theme, want_theme: want, side: side && w >= 72, nerd }
     a.expanded.insert(root.clone(), true)
     a.grid.resize(w, h)
     if a.side { a.rebuild_tree() }
@@ -275,7 +287,7 @@ pub fn App.after_first_frame(mut a: App) {
 }
 priv fn App.save_cfg(mut a: App) needs { std.sys.Fs } {
     let name = std.json.Value.Str { value: a.theme.name.clone() }.encode()
-    let s = "{\n  \"nerdFont\": ${a.nerd},\n  \"sidebar\": ${a.side},\n  \"theme\": $name,\n  \"themeColors\": ${a.theme.to_list()}\n}\n"
+    let s = "{\n  \"followTerminal\": ${a.follow_cd},\n  \"nerdFont\": ${a.nerd},\n  \"sidebar\": ${a.side},\n  \"theme\": $name,\n  \"themeColors\": ${a.theme.to_list()}\n}\n"
     let _ = try std.sys.Fs.make_dir_all(a.conf)
     let _ = write_file(join(a.conf, "config.json"), s)
 }
@@ -372,6 +384,33 @@ pub fn App.refresh(mut a: App) needs { std.sys.Fs } {
     a.jobs.push(.Git(a.root.clone()))
     a.check_disk()
 }
+/// En qué carpeta está una terminal: si se cambió con `cd`, el explorador va detrás.
+pub fn App.term_at(mut a: App, id: u64, d: str) needs { std.sys.Fs } {
+    if !a.follow_cd || !a.term_open || a.term_tab >= a.terms.len() || a.terms[a.term_tab].id != id { return }
+    if d.is_empty() || d == a.root || !is_dir(d) { return }
+    // La raíz puede pasar por un enlace y ser la misma carpeta.
+    if ((try std.sys.Fs.resolve(a.root)).ok() ?? "") != d { a.set_root(d) }
+}
+/// Cambia la carpeta del editor. Los archivos abiertos se quedan como están.
+pub fn App.set_root(mut a: App, d: str) needs { std.sys.Fs } {
+    a.expanded.insert(d.clone(), true)
+    a.root = d.clone()
+    a.tree_sel = 0
+    a.tree_top = 0
+    a.tree.clear()
+    if a.side { a.rebuild_tree() }
+    a.git.clear()
+    a.git_dirs.clear()
+    a.branch = ""
+    a.files.clear()
+    a.indexed = false
+    a.jobs.push(.Git(d.clone()))
+    if a.over.kind == .Pal && a.over.mode == .Any {
+        a.jobs.push(.Index(d.clone()))
+        a.filter(false)
+    }
+    a.js_root()
+}
 /// Trae los cambios hechos por fuera en archivos que aquí no se han tocado.
 priv fn App.check_disk(mut a: App) needs { std.sys.Fs } {
     for i in 0..a.docs.len() {
@@ -458,7 +497,7 @@ pub fn App.open(mut a: App, p: str, at: Option<Pos>) -> bool needs { std.sys.Fs 
     if a.narrow() { a.side = false }
     true
 }
-priv fn App.go_tab(mut a: App, i: u64) {
+pub fn App.go_tab(mut a: App, i: u64) {
     if i < a.docs.len() {
         a.tab = i
         a.focus = .Editor
@@ -508,14 +547,19 @@ pub fn App.save(mut a: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
     a.docs[i].mark_saved()
     if disk == 0 { a.reveal(p) }
     a.jobs.push(.Git(a.root.clone()))
+    a.js_saved(p)
     a.say("Guardado ${a.rel(p)}")
     true
 }
 priv fn App.answer(mut a: App, ask: Ask, text: str) needs { std.sys.Fs } {
+    if ask is .Js(rid) {
+        a.js_reply(rid, std.json.Value.Str { value: text.clone() }.encode())
+        return
+    }
     let s = text.trim()
     if s.is_empty() { return }
     match ask {
-        .Nothing => {},
+        .Nothing | .Js(_) => {},
         .SaveAs(i) => {
             let p = join(a.root, s)
             if exists(p) {
@@ -572,6 +616,7 @@ priv fn App.answer(mut a: App, ask: Ask, text: str) needs { std.sys.Fs } {
 priv fn App.yes(mut a: App, y: Yes) needs { std.sys.Fs } {
     match y {
         .No => {},
+        .Js(rid, i) => a.js_reply(rid, "$i"),
         .SaveClose(i) => if a.save(i, false) { a.close_tab(i, true) },
         .DropClose(i) => a.close_tab(i, true),
         .Overwrite(i) => { let _ = a.save(i, true) },
@@ -697,6 +742,9 @@ pub fn App.msg(mut a: App, m: Msg) needs { std.sys.Fs } {
             }
         },
         .Exts(v) => a.set_exts(v.clone()),
+        .Cwd(id, d) => a.term_at(id, d),
+        .Js(gen, v) => a.js_msg(gen, v),
+        .JsEnd(gen, why) => a.js_end(gen, why),
     }
 }
 pub fn App.set_exts(mut a: App, move v: Vec<Ext>) needs { std.sys.Fs } {
@@ -713,6 +761,7 @@ pub fn App.set_exts(mut a: App, move v: Vec<Ext>) needs { std.sys.Fs } {
         let l = a.docs[i].lang
         if a.hl.langs[l].mode == .Grammar { a.need_grammar(a.hl.langs[l].scope.clone()) }
     }
+    a.js_start(false)
     // Si el tema venía de una extensión, tomar su versión más nueva.
     for i in 0..THEMES { if theme_name(i) == a.want_theme { return } }
     for x in a.exts {
@@ -737,14 +786,19 @@ priv fn downloads(n: u64) -> str {
     if n >= 1_000_000 { "${n / 1_000_000}.${n / 100_000 % 10} M" } else if n >= 1000 { "${n / 1000} mil" } else { "$n" }
 }
 priv struct Ranked { n: i64, i: u64, item: Item }
-priv fn App.filter(mut a: App, typed: bool) needs { std.sys.Fs } {
+pub fn App.filter(mut a: App, typed: bool) needs { std.sys.Fs } {
     if a.over.kind != .Pal { return }
     let q = a.over.input.s.clone()
     let busy = false
     let items: Vec<Item> = []
     let first = ch(q, 0)
     let rest = if q.is_empty() { "" } else { tail(q, clen(q, 0)) }
-    if a.over.mode == .Store {
+    if a.over.mode == .Ask {
+        for i in 0..a.over.all.len() {
+            if fuzzy(q, a.over.all[i].label) is .Some(f) { items.push(Item { label: a.over.all[i].label.clone(), detail: a.over.all[i].detail.clone(), hits: f.1.clone(), act: .Reply(i) }) }
+        }
+        if items.is_empty() { items.push(none("Ninguna coincide")) }
+    } else if a.over.mode == .Store {
         if typed {
             a.store_id += 1
             a.jobs.push(.Store(q, a.store_id))
@@ -778,6 +832,9 @@ priv fn App.filter(mut a: App, typed: bool) needs { std.sys.Fs } {
         }
         for h in a.grep { items.push(a.grep_item(h, q)) }
         if items.is_empty() && !busy { items.push(none(if q.len() < 2 { "Escribe al menos dos letras" } else { "Sin resultados" })) }
+    } else if first == 33 {
+        items = a.diag_items(rest.trim())
+        if items.is_empty() { items.push(none(if a.js.on { "Sin problemas a la vista" } else { "Los problemas los encuentran las extensiones: Alt+X abre la tienda" })) }
     } else if first == 58 {
         let total = if a.has_doc() { a.docs[a.tab].lines.len() } else { 0 }
         let n = number(rest.trim()) ?? 0
@@ -836,6 +893,9 @@ priv fn App.command_items(a: App, q: str) -> Vec<Item> {
     let v: Vec<Ranked> = []
     for c in commands() {
         if fuzzy(q, c.title) is .Some(f) { v.push(Ranked { n: f.0, i: v.len(), item: Item { label: c.title.clone(), detail: c.keys.clone(), hits: f.1.clone(), act: .Cmd(c.id.clone()) } }) }
+    }
+    for c in a.js.commands {
+        if fuzzy(q, c.title) is .Some(f) { v.push(Ranked { n: f.0, i: v.len(), item: Item { icon: .Some(file_icon("a.js")), label: c.title.clone(), detail: "extensión", hits: f.1.clone(), act: .Cmd(c.id.clone()) } }) }
     }
     for x in a.exts {
         for c in x.commands {
@@ -939,6 +999,7 @@ priv fn App.accept(mut a: App) needs { std.sys.Fs } {
             a.focus = .Editor
         },
         .Cmd(id) => a.run(id),
+        .Reply(i) => if a.js.asking != 0 { a.js_reply(a.js.asking, "$i") },
         .Theme(i) => if a.theme_at(i) is .Some(t) {
             a.want_theme = t.name.clone()
             a.theme = t
@@ -953,6 +1014,14 @@ priv fn App.accept(mut a: App) needs { std.sys.Fs } {
     }
 }
 
+/// Escribe algo en la terminal integrada, abriéndola si hace falta.
+pub fn App.term_send(mut a: App, s: str) {
+    if a.terms.is_empty() { a.new_term() }
+    a.term_open = true
+    a.focus = .Term
+    a.terms[a.term_tab].send(s)
+}
+
 // ---- comandos de extensiones y snippets ----
 priv fn App.ext_command(mut a: App, id: str) needs { std.sys.Fs } {
     if !a.has_doc() { return }
@@ -965,10 +1034,7 @@ priv fn App.ext_command(mut a: App, id: str) needs { std.sys.Fs } {
         }
         let _ = a.save(t, false)
         if a.over.kind != .Closed { return }
-        if a.terms.is_empty() { a.new_term() }
-        a.term_open = true
-        a.focus = .Term
-        a.terms[a.term_tab].send("$cmd\r")
+        a.term_send("$cmd\r")
         return
     }
     let some = a.docs[t].has_sel()
@@ -990,7 +1056,7 @@ priv fn App.load_snips(mut a: App, lang: str) needs { std.sys.Fs } {
         }
     }
 }
-priv fn App.insert_snip(mut a: App, from: Pos, s: Snip) {
+pub fn App.insert_snip(mut a: App, from: Pos, s: Snip) {
     let t = a.tab
     let line = a.docs[t].lines[from.l].clone()
     let ind = line[0..lead(line)].clone()
@@ -1017,18 +1083,30 @@ priv fn App.word_before(a: App) -> Option<(Pos, str)> {
     if n < p.c { .Some((Pos { l: p.l, c: n }, tail(s, n))) } else { .None }
 }
 priv struct Seen { w: str, n: u64 }
-priv fn App.suggest(mut a: App) needs { std.sys.Fs } {
+/// Junta lo que proponen las extensiones con los snippets y las palabras del archivo.
+pub fn App.suggest(mut a: App) needs { std.sys.Fs } {
     a.comp.on = false
-    let .Some(wb) = a.word_before() else { return }
+    if !a.has_doc() { return }
+    let items: Vec<CompItem> = []
+    for o in move a.js_offers() { items.push(CompItem { word: o.label.clone(), kind: o.kind.clone(), offer: .Some(o) }) }
+    // Si una extensión conoce el lenguaje, adivinar palabras solo estorba.
+    let know = !items.is_empty()
+    for x in move a.suggest_own() { if !know || x.snip.is_some() { items.push(x) } }
+    if items.is_empty() { return }
+    let from = if a.word_before() is .Some(wb) { wb.0 } else { a.docs[a.tab].cur }
+    a.comp = Comp { on: true, from, items }
+}
+priv fn App.suggest_own(mut a: App) -> Vec<CompItem> needs { std.sys.Fs } {
+    let items: Vec<CompItem> = []
+    let .Some(wb) = a.word_before() else { return items }
     let w = wb.1.clone()
     let t = a.tab
     let l = a.docs[t].lang
     let mode = a.hl.langs[l].mode
-    if chars(w) < 2 || is_digit(ch(w, 0)) || mode == .Plain || mode == .Markdown || mode == .Diff || mode == .Json { return }
+    if chars(w) < 2 || is_digit(ch(w, 0)) || mode == .Plain || mode == .Markdown || mode == .Diff || mode == .Json { return items }
     let id = a.docs[t].lang_id.clone()
     a.load_snips(id)
     let lw = std.text.lower(w)
-    let items: Vec<CompItem> = []
     for s in a.snips {
         if items.len() < 4 && s.lang == id && std.text.lower(s.prefix).starts_with(lw) { items.push(CompItem { word: s.prefix.clone(), kind: "snippet", snip: .Some(s.clone()) }) }
     }
@@ -1060,14 +1138,16 @@ priv fn App.suggest(mut a: App) needs { std.sys.Fs } {
     kw.sort()
     for k in kw { if k != w && !count.contains_str(k) && std.text.lower(k).starts_with(lw) { items.push(CompItem { word: k.clone(), kind: "palabra clave" }) } }
     items.truncate(8)
-    if !items.is_empty() { a.comp = Comp { on: true, from: wb.0, items } }
+    items
 }
 priv fn App.take_comp(mut a: App) {
     if !a.comp.on || !a.has_doc() { return }
     a.comp.on = false
     let it = a.comp.items[a.comp.sel].clone()
     let from = a.comp.from
-    if it.snip is .Some(s) {
+    if it.offer is .Some(o) {
+        a.js_take(o)
+    } else if it.snip is .Some(s) {
         a.insert_snip(from, s)
     } else {
         let cur = a.docs[a.tab].cur
@@ -1186,11 +1266,27 @@ pub fn App.run(mut a: App, id: str) needs { std.sys.Fs } {
             a.save_cfg()
             a.say(if a.nerd { "Iconos de Nerd Font. Si ves cuadritos, F6 vuelve a las insignias" } else { "Iconos en modo insignia" })
         },
+        "fix" | "format" | "autoformat" | "hover" | "def" | "refs" | "impl" | "type" => a.js_do(id),
+        "rename-symbol" => a.js_do("rename"),
+        "ext-reply" => a.js_do("reply"),
+        "ext-bar" => a.js_do("status"),
+        "ext-settings" => a.js_do("settings"),
+        "ext-trust" => a.js_do("trust"),
+        "ext-log" => a.js_do("log"),
+        "ext-restart" => a.js_start(true),
+        "problems" => a.palette("!", .Any),
+        "next-problem" => a.next_diag(),
+        "follow" => {
+            a.follow_cd = !a.follow_cd
+            a.save_cfg()
+            a.say(if a.follow_cd { "El explorador sigue la carpeta de la terminal" } else { "El explorador se queda en esta carpeta" })
+            a.term_dirty = true
+        },
         "exts" => a.palette("", .Exts),
         "store" => a.palette("", .Store),
         "usage" => {
             a.comp.on = false
-            a.over = Overlay { kind: .Usage }
+            a.over = Overlay { kind: .Usage, title: "Uso de IA" }
             a.jobs.push(.Usage(umin(sub(a.grid.w, 8), 72)))
         },
         "usage-claude" => a.confirm("Conectar Claude Code", "Claude Code le pasará tus porcentajes de 5 horas y de la semana a este editor, y los mostrará en su barra de estado. Se agrega una línea a ~/.claude/settings.json.", [opt("Conectar", .Connect), opt("Cancelar", .No)]),
@@ -1208,7 +1304,7 @@ pub fn App.run(mut a: App, id: str) needs { std.sys.Fs } {
                 a.confirm("Salir", text, [opt("Guardar todo y salir", .SaveQuit), opt("Salir sin guardar", .Quit), opt("Cancelar", .No)])
             }
         },
-        _ => a.ext_command(id),
+        _ => if (a.js.commands.any { c => c.id == id }) { a.js_cmd(id) } else { a.ext_command(id) },
     }
 }
 pub fn App.paste(mut a: App, s: str) needs { std.sys.Fs } {
@@ -1282,6 +1378,7 @@ pub fn App.key(mut a: App, k: Key) needs { std.sys.Fs } {
             115 => "save",
             110 => "new",
             119 => "close",
+            46 => "fix",
             113 => "quit",
             98 => "sidebar",
             101 => "tree",
@@ -1291,12 +1388,26 @@ pub fn App.key(mut a: App, k: Key) needs { std.sys.Fs } {
             _ => "",
         }
     } else if alt {
-        match c { 102 => "grep", 111 => "symbols", 117 => "usage", 120 => "store", _ => "" }
+        match c {
+            102 => "grep",
+            105 => "hover",
+            109 => "ext-reply",
+            111 => "symbols",
+            112 => "problems",
+            114 => "rename-symbol",
+            117 => "usage",
+            120 => "store",
+            K_ENTER => if a.find.on && a.find.active { "" } else { "fix" },
+            _ => "",
+        }
     } else {
         ""
     }
     if c == K_F + 2 { id = "rename" }
     if c == K_F + 6 { id = "icons" }
+    if c == K_F + 8 { id = "next-problem" }
+    if c == K_F + 12 { id = if shift { "refs" } else { "def" } }
+    if c == 102 && k.m == M_ALT | M_SHIFT { id = "format" }
     if id.is_empty() { for x in a.exts { for b in x.keys { if b.key == k { id = b.cmd.clone() } } } }
     if !id.is_empty() {
         a.run(id)
@@ -1359,12 +1470,16 @@ priv fn App.edit_key(mut a: App, k: Key) needs { std.sys.Fs } {
     let page = umax(sub(a.layout().editor.h, 2), 1).to_i64()
     let t = a.tab
     let typed = false
-    if k.k == 104 && ctrl {
+    let ask = false
+    if k.k == 32 && ctrl {
+        typed = true
+        ask = true
+    } else if k.k == 104 && ctrl {
         a.docs[t].backspace(true)
     } else if is_char(k.k) {
         if k.m != 0 { return }
         a.docs[t].type_char(k.k)
-        typed = is_word(k.k)
+        typed = !is_space(k.k)
     } else {
         let word = ctrl || alt
         match k.k {
@@ -1403,7 +1518,12 @@ priv fn App.edit_key(mut a: App, k: Key) needs { std.sys.Fs } {
             _ => {},
         }
     }
-    if typed { a.suggest() } else { a.comp.on = false }
+    if typed {
+        a.suggest()
+        a.js_complete(ask)
+    } else {
+        a.comp.on = false
+    }
 }
 /// Un prefijo exacto de snippet se expande con Tab.
 priv fn App.tab_key(mut a: App) needs { std.sys.Fs } {
@@ -1647,6 +1767,7 @@ pub fn App.mouse_down(mut a: App, x: u64, y: u64) needs { std.sys.Fs } {
         .TermTab(i) => {
             a.term_tab = i
             a.focus = .Term
+            a.term_dirty = true
         },
         .Item(i) => {
             a.over.sel = i

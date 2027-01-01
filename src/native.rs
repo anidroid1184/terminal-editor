@@ -5,7 +5,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -304,6 +304,8 @@ impl Host for Native {
             }
         });
         let tx = self.tx.clone();
+        let (pid, done) = (c.id(), Arc::new(AtomicBool::new(false)));
+        let gone = done.clone();
         std::thread::spawn(move || {
             for l in std::io::BufRead::lines(std::io::BufReader::new(o)).map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str(&l) {
@@ -313,11 +315,12 @@ impl Host for Native {
                 }
             }
             let _ = c.wait();
+            gone.store(true, Ordering::Relaxed);
             let _ = tx.send(In::Msg(Msg::JsEnd(gen)));
         });
         let s = |p: &Path| p.to_string_lossy().to_string();
         let _ = wt.send(serde_json::json!({ "t": "init", "root": s(root), "dir": s(&conf.join("extensiones")), "conf": s(&conf), "dark": dark }).to_string());
-        Ok(Some(Box::new(Motor(wt))))
+        Ok(Some(Box::new(Motor { tx: Some(wt), pid, done })))
     }
     fn copy(&self, s: &str) {
         // OSC 52: la propia terminal lo pone en el portapapeles, incluso por SSH.
@@ -331,10 +334,30 @@ impl Host for Native {
     }
 }
 const MOTOR: &str = include_str!("../js/motor.js");
-struct Motor(Sender<String>);
+struct Motor {
+    tx: Option<Sender<String>>,
+    pid: u32,
+    done: Arc<AtomicBool>,
+}
 impl Pipe for Motor {
     fn send(&self, line: &str) {
-        let _ = self.0.send(line.into());
+        if let Some(t) = &self.tx {
+            let _ = t.send(line.into());
+        }
+    }
+}
+impl Drop for Motor {
+    fn drop(&mut self) {
+        // Al soltar la entrada, Node se cierra solo; si una extensión lo tiene atascado, se termina.
+        self.tx = None;
+        let (pid, done) = (self.pid, self.done.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            if !done.load(Ordering::Relaxed) {
+                let (a, b) = if cfg!(windows) { ("taskkill", vec!["/F".into(), "/PID".into(), pid.to_string()]) } else { ("kill", vec!["-9".to_string(), pid.to_string()]) };
+                let _ = Command::new(a).args(b).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        });
     }
 }
 /// La carpeta donde está parado un proceso.

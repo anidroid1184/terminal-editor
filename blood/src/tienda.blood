@@ -22,7 +22,7 @@ priv fn get(url: str, mb: u64) -> Result<Vec<u8>, str> needs { std.sys.Process }
     if !url.starts_with("https://") && !local { return .Err("la tienda respondió con una dirección que no es segura") }
     let max = mb * 1_048_576
     let c = std.sys.command("curl")
-    c.args = ["-q", "-fsSL", "--connect-timeout", "10", "--max-time", "120", "--max-redirs", "5", "--max-filesize", "$max", "-A", "txb/0.2.0"]
+    c.args = ["-q", "-fsSL", "--connect-timeout", "10", "--max-time", "120", "--max-redirs", "5", "--max-filesize", "$max", "-A", "txb/0.3.0"]
     if !local { for a in ["--proto", "=https", "--proto-redir", "=https"] { c.args.push(a.clone()) } }
     c.args.push("--")
     c.args.push(url.clone())
@@ -93,7 +93,8 @@ pub fn valid_id(s: str) -> bool {
 }
 pub struct Installed { id: str, note: str }
 /// Descarga, comprueba e instala una extensión en `dir`.
-pub fn store_install(shop: str, id: str, dir: str) -> Result<Installed, str> needs { std.sys.Process, std.sys.Fs } {
+pub fn store_install(shop: str, id: str, dir: str) -> Result<Installed, str> needs { std.sys.Process, std.sys.Fs } { fetch(shop, id, dir, 0) }
+priv fn fetch(shop: str, id: str, dir: str, depth: u64) -> Result<Installed, str> needs { std.sys.Process, std.sys.Fs } {
     if std.text.lower(id).ends_with(".vsix") {
         let b = std.sys.Fs.read(id) catch { _ => return .Err("no pude leer ese archivo") }
         return unpack(b, dir)
@@ -105,15 +106,16 @@ pub fn store_install(shop: str, id: str, dir: str) -> Result<Installed, str> nee
         .Err(e) => return .Err(e),
         .Ok(x) => { v = x },
     }
-    let .Some(f) = v.get_view("files") else { return .Err("esa extensión no tiene descarga") }
-    let url = js(f, "download")
-    if url.is_empty() { return .Err("esa extensión no tiene descarga") }
+    // Las que traen un programa compilado publican una descarga por sistema.
+    let from = pick_file(v, platform())
+    let url = from.0.clone()
+    if url.is_empty() { return .Err("esa extensión no tiene versión para este sistema") }
     let b: Vec<u8> = []
     match get(url, 200) {
         .Err(e) => return .Err(e),
         .Ok(x) => { b = x },
     }
-    let sum = js(f, "sha256")
+    let sum = from.1.clone()
     if !sum.is_empty() {
         match get(sum, 1) {
             .Err(e) => return .Err(e),
@@ -124,11 +126,48 @@ pub fn store_install(shop: str, id: str, dir: str) -> Result<Installed, str> nee
             },
         }
     }
-    unpack(b, dir)
+    let got = unpack(b, dir)
+    if got is .Err(e) { return .Err(e.clone()) }
+    let .Ok(x) = got else { return .Err("") }
+    // Algunas no sirven sin otra. Una sola ronda: las dependencias no suelen tener más.
+    let note = x.note.clone()
+    let pkg = jsonc(std.text.from_utf8_lossy((try std.sys.Fs.read(join(join(dir, x.id), "package.json"))).ok() ?? [])) ?? .Null
+    for need in jstrs(pkg, "extensionDependencies") {
+        let low = std.text.lower(need)
+        if depth > 0 || low.starts_with("vscode.") || exists(join(dir, low)) { continue }
+        match fetch(shop, need, dir, 1) {
+            .Ok(_) => note.push(", con $need"),
+            .Err(e) => note.push("; falta $need: $e"),
+        }
+    }
+    .Ok(Installed { id: x.id.clone(), note })
 }
-/// Solo texto de configuración: ni programas ni imágenes.
-priv fn wanted_file(rel: str) -> bool {
+/// Nombre de este sistema en la tienda.
+priv fn platform() -> str needs { std.sys.Fs } {
+    let os = if std.os.target() is .MacOs { "darwin" } else if exists("/etc/alpine-release") { "alpine" } else { "linux" }
+    "$os-${if std.os.host_cpu() is .Aarch64 { "arm64" } else { "x64" }}"
+}
+/// Descarga y firma para este sistema, o las que sirven en cualquiera.
+priv fn pick_file(v: std.json.Value, me: str) -> (str, str) {
+    let main = ""
+    let sum = ""
+    if v.get_view("files") is .Some(f) {
+        main = js(f, "download")
+        sum = js(f, "sha256")
+    }
+    let url = main.clone()
+    if v.get_view("downloads") is .Some(d) {
+        url = js(d, me)
+        if url.is_empty() { url = js(d, "universal") }
+    }
+    // La firma que viene en la ficha es la de su descarga principal; las demás siguen el mismo nombre.
+    if url != main && !sum.is_empty() { sum = if url.ends_with(".vsix") { "${url[0..url.len() - 5]}.sha256" } else { "" } }
+    (url, sum)
+}
+/// Sin programa basta con los archivos de configuración; con programa hace falta casi todo.
+priv fn wanted_file(rel: str, program: bool) -> bool {
     let l = std.text.lower(rel)
+    if program { return !l.ends_with(".map") }
     if l.starts_with("node_modules/") { return false }
     l.ends_with(".json") || l.ends_with(".jsonc") || l.ends_with(".tmlanguage") || l.ends_with(".tmtheme") || l.ends_with(".code-snippets") || l.starts_with("license")
 }
@@ -138,7 +177,7 @@ priv fn risky(rel: str) -> bool {
     false
 }
 priv fn unpack(b: Vec<u8>, dir: str) -> Result<Installed, str> needs { std.sys.Fs } {
-    let opts = zip.Options { max_archive_bytes: 210 << 20, max_entry_bytes: 64 << 20, max_inflated_bytes: 400 << 20, max_inflate_bytes: 64 << 20 }
+    let opts = zip.Options { max_archive_bytes: 210 << 20, max_entry_bytes: 256 << 20, max_inflated_bytes: 900 << 20, max_inflate_bytes: 256 << 20 }
     let z = zip.Archive.from_bytes_with(b, opts) catch { _ => return .Err("el archivo .vsix está dañado") }
     let raw = z.bytes("extension/package.json", opts) catch { _ => return .Err("no parece una extensión de VS Code") }
     let pkg = std.text.from_utf8_lossy(raw)
@@ -146,40 +185,59 @@ priv fn unpack(b: Vec<u8>, dir: str) -> Result<Installed, str> needs { std.sys.F
     let id = std.text.lower("${js(v, "publisher")}.${js(v, "name")}")
     if !valid_id(id) || id.ends_with(".") { return .Err("tiene un nombre que no se puede usar de carpeta") }
     let .Some(x) = ext_parse(pkg, "") else { return .Err("su package.json no se entiende") }
-    let program = jhas(v, "main") || jhas(v, "browser")
     // Una extensión sin nada aprovechable solo confundiría: mejor decirlo.
     if !x.useful() {
-        return .Err(if program { "${x.title} es un programa en JavaScript que solo corre dentro de VS Code; tx usa temas, lenguajes y snippets" } else { "${x.title} no trae temas, lenguajes ni snippets" })
+        return .Err(if jhas(v, "browser") { "${x.title} solo funciona en un navegador" } else { "${x.title} no trae nada que se pueda usar en la terminal" })
     }
     let tmp = join(dir, ".$id.nueva")
     let _ = try std.sys.Fs.remove_tree(tmp)
-    if put_files(z, opts, tmp) is .Some(e) {
+    if put_files(z, opts, tmp, x.js) is .Some(e) {
         let _ = try std.sys.Fs.remove_tree(tmp)
         return .Err(e)
     }
     let to = join(dir, id)
     let _ = try std.sys.Fs.remove_tree(to)
     std.sys.Fs.rename(tmp, to) catch { _ => return .Err("no pude escribir en $dir") }
-    let note = "${x.title}: ${x.summary()}"
-    if program { note.push(" (su parte en JavaScript no corre aquí)") }
-    .Ok(Installed { id, note })
+    .Ok(Installed { id, note: "${x.title}: ${x.summary()}" })
 }
 /// Escribe los archivos útiles. Devuelve el problema, si lo hubo.
-priv fn put_files(z: zip.Archive, opts: zip.Options, tmp: str) -> Option<str> needs { std.sys.Fs } {
+priv fn put_files(z: zip.Archive, opts: zip.Options, tmp: str, program: bool) -> Option<str> needs { std.sys.Fs } {
     let total: u64 = 0
     let es = z.entries()
     for i in 0..es.len() {
         let name = es[i].path.clone()
         if !name.starts_with("extension/") || name.ends_with("/") { continue }
         let rel = tail(name, 10)
-        if rel.is_empty() || !wanted_file(rel) { continue }
+        if rel.is_empty() || !wanted_file(rel, program) { continue }
         if risky(rel) { return .Some("trae rutas peligrosas") }
         let data = z.bytes_at(i, opts) catch { _ => return .Some("no pude descomprimir $rel") }
         total += data.len()
-        if total > 200 << 20 { return .Some("es demasiado grande") }
+        if total > 800 << 20 { return .Some("es demasiado grande") }
         let p = join(tmp, rel)
         std.sys.Fs.make_dir_all(dir_of(p)) catch { _ => return .Some("no pude escribir en $tmp") }
-        std.sys.Fs.write(p, data) catch { _ => return .Some("no pude escribir en $tmp") }
+        let run = program && ((es[i].external_attrs >> 16) & 73 != 0 || begins(data, [0x7f, 69, 76, 70]) || begins(data, [35, 33]))
+        if !put_file(p, data, if run { 0x1ed } else { 0x1a4 }) { return .Some("no pude escribir en $tmp") }
     }
     .None
+}
+priv fn begins(b: [u8], what: [u8]) -> bool {
+    if b.len() < what.len() { return false }
+    for i in 0..what.len() { if b[i] != what[i] { return false } }
+    true
+}
+/// Crea el archivo con sus permisos.
+priv fn put_file(p: str, b: [u8], mode: u32) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), .Truncate, mode) catch { _ => return false }
+    let ok = (try std.sys.Fs.write_all(fd, b)).is_ok()
+    (try std.sys.Fs.close(move fd)).is_ok() && ok
+}
+
+test "tienda: cada sistema tiene su descarga" {
+    let v = jsonc(r#"{"files":{"download":"https://x/r@alpine-arm64.vsix","sha256":"https://x/r@alpine-arm64.sha256"},"downloads":{"linux-x64":"https://x/r@linux-x64.vsix","alpine-arm64":"https://x/r@alpine-arm64.vsix"}}"#) ?? .Null
+    let a = pick_file(v, "linux-x64")
+    assert a.0 == "https://x/r@linux-x64.vsix" && a.1 == "https://x/r@linux-x64.sha256"
+    assert pick_file(v, "win32-x64").0 == ""
+    let v = jsonc(r#"{"files":{"download":"https://x/p.vsix","sha256":"https://x/p.sha256"},"downloads":{"universal":"https://x/p.vsix"}}"#) ?? .Null
+    let b = pick_file(v, "darwin-arm64")
+    assert b.0 == "https://x/p.vsix" && b.1 == "https://x/p.sha256"
 }

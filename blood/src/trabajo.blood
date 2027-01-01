@@ -106,11 +106,24 @@ pub fn all_exts(conf: str, home: str) -> Vec<Ext> needs { std.sys.Fs } {
     // Las propias ganan: una carpeta con el mismo nombre reemplaza a la incluida.
     for x in move builtin_exts() { if !(v.any { y => y.name == x.name }) { v.push(x) } }
     if !home.is_empty() {
+        // De VS Code se toman temas, lenguajes y snippets; los programas solo los de la tienda propia.
         for d in [".vscode/extensions", ".vscode-oss/extensions", ".cursor/extensions", ".vscode-server/extensions"] {
-            for x in move read_exts(join(home, d)) { v.push(x) }
+            for x in move read_exts(join(home, d)) {
+                x.js = false
+                if x.useful() { v.push(x) }
+            }
         }
     }
     v
+}
+/// La carpeta donde está parado un proceso, o "" si el sistema no deja saberlo.
+pub fn cwd_of(pid: u32) -> str needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Linux { return (try std.sys.Fs.read_link("/proc/$pid/cwd")).ok() ?? "" }
+    let c = std.sys.command("lsof")
+    c.args = ["-a", "-d", "cwd", "-Fn", "-p", "$pid"]
+    let o = std.sys.run_bytes(c, 1 << 16) catch { _ => return "" }
+    for l in std.text.split(std.text.from_utf8_lossy(o.stdout), "\n") { if l.starts_with("n") { return tail(l, 1) } }
+    ""
 }
 /// Hace un pedido y devuelve las respuestas, en orden.
 pub fn do_job(j: Job, at: Places) -> Vec<Msg> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
@@ -124,6 +137,7 @@ pub fn do_job(j: Job, at: Places) -> Vec<Msg> needs { std.sys.Fs, std.sys.Proces
             let r = usage(at, w)
             [.Usage(r.0, r.1)]
         },
+        .Cwd(id, pid) => [.Cwd(id, cwd_of(pid))],
         .Connect => [.Connected(connect_claude(at))],
         .Install(id) => {
             let r = store_install(at.shop, id, join(at.conf, "extensiones"))

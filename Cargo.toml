@@ -1,6 +1,6 @@
 [package]
 name = "tx"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Editor de código para la terminal: explorador, colores, terminal integrada y extensiones"
 
